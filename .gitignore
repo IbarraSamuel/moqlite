@@ -1,0 +1,7 @@
+.pixi/
+package/
+*.mojoc
+.DS_Store
+*.db
+*.db-wal
+*.db-shm

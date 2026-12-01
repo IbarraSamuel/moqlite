@@ -1,0 +1,411 @@
+"""Lightweight `Row` view and compile-time reflection row-to-struct decoding."""
+
+from std.builtin.enum_like import EnumLike
+from std.builtin.rebind import downcast
+from std.builtin.tuple import __TupleLike
+from std.builtin.variadics import TypeList
+from std.collections import Array, List, Span
+from std.ffi import CStringSpan, c_int
+from std.memory import ImmPointer, MaybeUninit, Pointer, unsafe_memcpy
+
+from .attr import _field_column_name, _field_is_skipped, _write_skipped_default
+from .constants import ColumnType, SQLITE_NULL
+from .ffi import _SqliteApi
+
+
+comptime _is_sql_scalar[T: AnyType]: Bool = (
+    T == Int64
+    or T == Int
+    or T == Int32
+    or T == Int16
+    or T == Int8
+    or T == UInt
+    or T == UInt64
+    or T == UInt32
+    or T == UInt16
+    or T == UInt8
+    or T == Bool
+    or T == Float64
+    or T == Float32
+    or T == String
+    or T == List[Byte]
+    or reflect[T].base_name() == "Optional"
+)
+
+
+def _destroy_partial_row_struct[
+    T: Movable
+](mut storage: MaybeUninit[T], initialized_fields: Int):
+    comptime r = reflect[T]
+    comptime ftypes = r.field_types()
+    comptime nfields = r.field_count()
+    var ptr = storage.unsafe_ptr()
+    comptime for fi in reversed(range(nfields)):
+        comptime FT = ftypes[fi]
+        comptime assert conforms_to(FT, Deinitable)
+        if initialized_fields > fi:
+            ref f = r.field_ref[fi](ptr[])
+            Pointer(to=f).unsafe_deinit_pointee()
+
+
+@inline(.always)
+def _col_is_null(api: _SqliteApi, stmt: Int, col: Int) -> Bool:
+    return api.column_type(stmt, c_int(col)) == SQLITE_NULL
+
+
+@inline(.always)
+def _col_bytes[
+    origin: ImmOrigin
+](api: _SqliteApi, stmt: Int, col: Int) -> Span[Byte, origin]:
+    if _col_is_null(api, stmt, col):
+        return Span[Byte, origin](
+            unsafe_ptr=ImmPointer[Byte, origin].unsafe_dangling(),
+            length=0,
+        )
+    var ptr = api.column_text(stmt, c_int(col))
+    var n = Int(api.column_bytes(stmt, c_int(col)))
+    if n <= 0:
+        return Span[Byte, origin](
+            unsafe_ptr=ImmPointer[Byte, origin].unsafe_dangling(),
+            length=0,
+        )
+    return Span[Byte, origin](
+        unsafe_ptr=ptr.unsafe_origin_cast[origin](), length=n
+    )
+
+
+@inline(.always)
+def _col_blob_bytes[
+    origin: ImmOrigin
+](api: _SqliteApi, stmt: Int, col: Int) -> Span[Byte, origin]:
+    if _col_is_null(api, stmt, col):
+        return Span[Byte, origin](
+            unsafe_ptr=ImmPointer[Byte, origin].unsafe_dangling(),
+            length=0,
+        )
+    guard case .Some(ptr) = api.column_blob(stmt, c_int(col)) else:
+        return Span[Byte, origin](
+            unsafe_ptr=ImmPointer[Byte, origin].unsafe_dangling(),
+            length=0,
+        )
+    var n = Int(api.column_bytes(stmt, c_int(col)))
+    if n <= 0:
+        return Span[Byte, origin](
+            unsafe_ptr=ImmPointer[Byte, origin].unsafe_dangling(),
+            length=0,
+        )
+    return Span[Byte, origin](
+        unsafe_ptr=ptr.unsafe_origin_cast[origin](), length=n
+    )
+
+
+def _decode_column[
+    T: Movable & Deinitable
+](api: _SqliteApi, stmt: Int, col: Int) raises -> T:
+    """Decode SQLite column `col` into Mojo type `T` at compile time."""
+    comptime r = reflect[T]
+    comptime bname = r.base_name()
+
+    comptime if bname == "Optional":
+        comptime assert conforms_to(T, EnumLike)
+        comptime Case1 = TypeList[
+            Trait=AnyType, downcast[T, EnumLike]._enum_case_types
+        ]()[1]
+        comptime assert conforms_to(Case1, __TupleLike)
+        comptime Inner = TypeList[
+            Trait=AnyType, downcast[Case1, __TupleLike].__element_types
+        ]()[0]
+        comptime assert conforms_to(Inner, Movable & Deinitable)
+        comptime InnerMD = downcast[Inner, Movable & Deinitable]
+        if _col_is_null(api, stmt, col):
+            var none_val = Optional[InnerMD](None)
+            return rebind_var[T](none_val^)
+        var inner_val = _decode_column[InnerMD](api, stmt, col)
+        var some_val = Optional[InnerMD](inner_val^)
+        return rebind_var[T](some_val^)
+
+    if _col_is_null(api, stmt, col):
+        raise Error(
+            String(
+                t"Unexpected SQL NULL in column {col} for non-optional type"
+                t" '{r.name()}'."
+            )
+        )
+
+    comptime if T == Int64:
+        return rebind_var[T](api.column_int64(stmt, c_int(col)))
+    elif T == Int:
+        return rebind_var[T](Int(api.column_int64(stmt, c_int(col))))
+    elif T == Int32:
+        return rebind_var[T](Int32(api.column_int64(stmt, c_int(col))))
+    elif T == Int16:
+        return rebind_var[T](Int16(api.column_int64(stmt, c_int(col))))
+    elif T == Int8:
+        return rebind_var[T](Int8(api.column_int64(stmt, c_int(col))))
+    elif T == UInt:
+        return rebind_var[T](UInt(api.column_int64(stmt, c_int(col))))
+    elif T == UInt64:
+        return rebind_var[T](UInt64(api.column_int64(stmt, c_int(col))))
+    elif T == UInt32:
+        return rebind_var[T](UInt32(api.column_int64(stmt, c_int(col))))
+    elif T == UInt16:
+        return rebind_var[T](UInt16(api.column_int64(stmt, c_int(col))))
+    elif T == UInt8:
+        return rebind_var[T](UInt8(api.column_int64(stmt, c_int(col))))
+    elif T == Bool:
+        return rebind_var[T](api.column_int64(stmt, c_int(col)) != 0)
+    elif T == Float64:
+        return rebind_var[T](api.column_double(stmt, c_int(col)))
+    elif T == Float32:
+        return rebind_var[T](Float32(api.column_double(stmt, c_int(col))))
+    elif T == String:
+        var b = _col_bytes[ImmUntrackedOrigin](api, stmt, col)
+        if len(b) == 0:
+            var empty = String("")
+            return rebind_var[T](empty^)
+        var s = String(StringSpan(unsafe_from_utf8=b))
+        return rebind_var[T](s^)
+    elif T == List[Byte]:
+        var b = _col_blob_bytes[ImmUntrackedOrigin](api, stmt, col)
+        var n = len(b)
+        var out = List[Byte](capacity=n)
+        if n > 0:
+            out.resize(unsafe_uninit_length=n)
+            unsafe_memcpy(dest=out.unsafe_ptr(), src=b.unsafe_ptr(), count=n)
+        return rebind_var[T](out^)
+    else:
+        comptime assert False, String(
+            t"moqlite: unsupported column target type '{r.name()}'"
+        )
+
+
+def _decode_struct_positional[
+    T: Movable & Deinitable
+](api: _SqliteApi, stmt: Int) raises -> T:
+    """Zero-overhead positional struct decode: SQL column 0..N-1 -> non-skipped fields 0..N-1.
+    """
+    comptime r = reflect[T]
+    comptime assert r.is_struct(), String(
+        t"moqlite: expected struct type, got '{r.name()}'"
+    )
+    comptime nfields = r.field_count()
+    comptime ftypes = r.field_types()
+
+    var storage = MaybeUninit[T]()
+    var struct_ptr = storage.unsafe_ptr()
+    var init_count = 0
+    var col = 0
+
+    try:
+        comptime for fi in range(nfields):
+            comptime FT = ftypes[fi]
+            comptime assert conforms_to(FT, Movable & Deinitable)
+            comptime FT_MD = downcast[FT, Movable & Deinitable]
+            ref field_ref = r.field_ref[fi](struct_ptr[])
+            var fptr = Pointer(to=field_ref).unsafe_bitcast[FT_MD]()
+
+            comptime if _field_is_skipped[T, fi]():
+                _write_skipped_default[FT_MD](fptr)
+            else:
+                var val = _decode_column[FT_MD](api, stmt, col)
+                fptr.unsafe_write(val^)
+                col += 1
+            init_count += 1
+    except err:
+        _destroy_partial_row_struct(storage, init_count)
+        storage^.unsafe_forget()
+        raise err^
+
+    return storage^.unsafe_assume_init()
+
+
+def _resolve_struct_column_map[
+    T: AnyType
+](api: _SqliteApi, stmt: Int) raises -> Array[Int, reflect[T].field_count()]:
+    """Resolve column names ONCE per prepared statement into a stack `Array` of column indices.
+    """
+    comptime r = reflect[T]
+    comptime nfields = r.field_count()
+    var col_count = Int(api.column_count(stmt))
+
+    var names = List[StringSpan[ImmUntrackedOrigin]](capacity=col_count)
+    for c in range(col_count):
+        if case .Some(p) = api.column_name(stmt, c_int(c)):
+            names.append(
+                StringSpan[ImmUntrackedOrigin](
+                    unsafe_from_utf8=CStringSpan[ImmUntrackedOrigin](
+                        unsafe_from_ptr=p
+                    )
+                )
+            )
+        else:
+            names.append(StringSpan[ImmUntrackedOrigin]())
+
+    var mapping = Array[Int, nfields](fill=-1)
+    comptime for fi in range(nfields):
+        comptime if not _field_is_skipped[T, fi]():
+            comptime target = _field_column_name[T, fi]()
+            var target_s: StaticString = materialize[target]()
+            var found = -1
+            for c in range(col_count):
+                if names[c] == target_s:
+                    found = c
+                    break
+            if found < 0:
+                raise Error(
+                    String(
+                        t"moqlite: SQL result missing column '{target_s}' for"
+                        t" struct '{r.name()}'."
+                    )
+                )
+            mapping[fi] = found
+    return mapping^
+
+
+def _decode_struct_mapped[
+    T: Movable & Deinitable
+](
+    api: _SqliteApi,
+    stmt: Int,
+    ref col_map: Array[Int, reflect[T].field_count()],
+) raises -> T:
+    """Decode a row into struct `T` using a pre-resolved column index map (O(1) per field).
+    """
+    comptime r = reflect[T]
+    comptime nfields = r.field_count()
+    comptime ftypes = r.field_types()
+
+    var storage = MaybeUninit[T]()
+    var struct_ptr = storage.unsafe_ptr()
+    var init_count = 0
+
+    try:
+        comptime for fi in range(nfields):
+            comptime FT = ftypes[fi]
+            comptime assert conforms_to(FT, Movable & Deinitable)
+            comptime FT_MD = downcast[FT, Movable & Deinitable]
+            ref field_ref = r.field_ref[fi](struct_ptr[])
+            var fptr = Pointer(to=field_ref).unsafe_bitcast[FT_MD]()
+
+            comptime if _field_is_skipped[T, fi]():
+                _write_skipped_default[FT_MD](fptr)
+            else:
+                var val = _decode_column[FT_MD](api, stmt, col_map[fi])
+                fptr.unsafe_write(val^)
+            init_count += 1
+    except err:
+        _destroy_partial_row_struct(storage, init_count)
+        storage^.unsafe_forget()
+        raise err^
+
+    return storage^.unsafe_assume_init()
+
+
+struct Row[origin: ImmOrigin](
+    Copyable, ImplicitlyCopyable, Movable, TrivialRegisterPassable
+):
+    """Lightweight non-owning view over the current SQLite result row.
+
+    Zero-copy accessors (`get_str`, `get_bytes`, `get_blob_bytes`) tie their
+    returned spans to `Self.origin` (the statement's borrow) and remain valid
+    until the next `step()`, `reset()`, or statement finalization.
+    """
+
+    var _api: Pointer[_SqliteApi, Self.origin]
+    var _stmt: Int
+
+    @inline(.always)
+    def __init__(
+        out self,
+        api: Pointer[_SqliteApi, Self.origin],
+        stmt: Int,
+    ):
+        self._api = api
+        self._stmt = stmt
+
+    @inline(.always)
+    def column_count(self) -> Int:
+        return Int(self._api[].column_count(self._stmt))
+
+    @inline(.always)
+    def column_type(self, col: Int) -> ColumnType:
+        return ColumnType.from_raw(
+            self._api[].column_type(self._stmt, c_int(col))
+        )
+
+    @inline(.always)
+    def column_name(self, col: Int) -> StringSpan[Self.origin]:
+        if case .Some(p) = self._api[].column_name(self._stmt, c_int(col)):
+            return StringSpan[Self.origin](
+                unsafe_from_utf8=CStringSpan[Self.origin](
+                    unsafe_from_ptr=p.unsafe_origin_cast[Self.origin]()
+                )
+            )
+        return StringSpan[Self.origin]()
+
+    @inline(.always)
+    def is_null(self, col: Int) -> Bool:
+        return _col_is_null(self._api[], self._stmt, col)
+
+    # --- Fast zero-copy & direct scalar accessors ---
+
+    @inline(.always)
+    def get_int64(self, col: Int) -> Int64:
+        return self._api[].column_int64(self._stmt, c_int(col))
+
+    @inline(.always)
+    def get_int(self, col: Int) -> Int:
+        return Int(self.get_int64(col))
+
+    @inline(.always)
+    def get_float64(self, col: Int) -> Float64:
+        return self._api[].column_double(self._stmt, c_int(col))
+
+    @inline(.always)
+    def get_bool(self, col: Int) -> Bool:
+        return self.get_int64(col) != 0
+
+    @inline(.always)
+    def get_bytes(self, col: Int) -> Span[Byte, Self.origin]:
+        """Borrow UTF-8 text column bytes zero-copy."""
+        return _col_bytes[Self.origin](self._api[], self._stmt, col)
+
+    @inline(.always)
+    def get_str(self, col: Int) -> StringSpan[Self.origin]:
+        """Borrow TEXT column zero-copy as a `StringSpan`."""
+        return StringSpan[Self.origin](unsafe_from_utf8=self.get_bytes(col))
+
+    @inline(.always)
+    def get_blob_bytes(self, col: Int) -> Span[Byte, Self.origin]:
+        """Borrow BLOB column bytes zero-copy."""
+        return _col_blob_bytes[Self.origin](self._api[], self._stmt, col)
+
+    # --- Ergonomic typed accessors & struct reflection ---
+
+    @inline(.always)
+    def get[T: Movable & Deinitable](self, col: Int) raises -> T:
+        """Read column `col` as `T` (supports ints, floats, `Bool`, `String`, `List[Byte]`, `Optional[T]`).
+        """
+        return _decode_column[T](self._api[], self._stmt, col)
+
+    def get[T: Movable & Deinitable](self, name: StringSpan) raises -> T:
+        """Read column by SQL name as `T`."""
+        var n = self.column_count()
+        for c in range(n):
+            if self.column_name(c) == name:
+                return _decode_column[T](self._api[], self._stmt, c)
+        raise Error(
+            String(t"moqlite: column '{name}' not found in result row.")
+        )
+
+    @inline(.always)
+    def as_struct[T: Movable & Deinitable](self) raises -> T:
+        """Decode this row positionally into struct `T` (zero runtime column-name lookup).
+        """
+        return _decode_struct_positional[T](self._api[], self._stmt)
+
+    def as_struct_by_name[T: Movable & Deinitable](self) raises -> T:
+        """Decode this row by SQL column name (respecting `sql_attr.column` & `sql_attr.skip`).
+        """
+        var col_map = _resolve_struct_column_map[T](self._api[], self._stmt)
+        return _decode_struct_mapped[T](self._api[], self._stmt, col_map)
