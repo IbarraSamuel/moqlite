@@ -8,6 +8,7 @@ from std.collections import Array, List, Span
 from std.ffi import CStringSpan, c_int
 from std.memory import ImmPointer, Pointer, unsafe_memcpy
 
+from .attr import _field_column_name, _field_is_skipped
 from .constants import (
     ColumnType,
     Null,
@@ -520,6 +521,111 @@ struct Statement[origin: ImmOrigin](Movable):
         """
         comptime for i in range(Ts.length):
             self.bind(i + 1, args[i])
+
+    @inline(.always)
+    def _lookup_prefixed_param(
+        self, prefix: StaticString, name: StringSpan
+    ) -> Int:
+        var bytes = name.as_bytes()
+        var n = len(bytes)
+        if n + 1 < 128:
+            var buf = Array[Byte, 128](uninitialized=True)
+            buf[0] = prefix.as_bytes()[0]
+            if n > 0:
+                unsafe_memcpy(
+                    dest=buf.unsafe_ptr().unsafe_offset(1),
+                    src=bytes.unsafe_ptr(),
+                    count=n,
+                )
+            buf[n + 1] = Byte(0)
+            return Int(
+                self._api[].bind_parameter_index(self._stmt, buf.unsafe_ptr())
+            )
+        var s = String(capacity_bytes=n + 2)
+        s += prefix
+        s += name
+        return Int(
+            self._api[].bind_parameter_index(
+                self._stmt, s.as_c_string_span().ptr()
+            )
+        )
+
+    def _resolve_struct_param_map[
+        T: AnyType
+    ](self, strict: Bool = False) raises SqliteError -> Array[
+        Int, reflect[T].field_count()
+    ]:
+        comptime r = reflect[T]
+        comptime assert r.is_struct(), String(
+            t"moqlite: expected struct type for bind_struct, got '{r.name()}'"
+        )
+        comptime nfields = r.field_count()
+        var mapping = Array[Int, nfields](fill=0)
+        comptime for fi in range(nfields):
+            comptime if not _field_is_skipped[T, fi]():
+                comptime col_name = _field_column_name[T, fi]()
+                var col_s: StaticString = materialize[col_name]()
+                var idx = self._lookup_prefixed_param(":", col_s)
+                if idx == 0:
+                    idx = self._lookup_prefixed_param("@", col_s)
+                if idx == 0:
+                    idx = self._lookup_prefixed_param("$", col_s)
+                if idx == 0 and strict:
+                    raise SqliteError.library(
+                        "bind_struct",
+                        String(
+                            t"Named parameter ':{col_s}' not found in SQL for"
+                            t" struct '{r.name()}'."
+                        ),
+                    )
+                mapping[fi] = idx
+        return mapping^
+
+    def _bind_struct_mapped[
+        T: AnyType
+    ](
+        mut self,
+        ref val: T,
+        ref param_map: Array[Int, reflect[T].field_count()],
+    ) raises SqliteError:
+        comptime r = reflect[T]
+        comptime nfields = r.field_count()
+        comptime for fi in range(nfields):
+            comptime if not _field_is_skipped[T, fi]():
+                var idx = param_map[fi]
+                if idx > 0:
+                    self.bind(idx, r.field_ref[fi](val))
+
+    def bind_struct[
+        T: AnyType
+    ](mut self, ref val: T, *, strict: Bool = False) raises SqliteError:
+        """Bind struct `val` fields to matching `:name` / `@name` / `$name` placeholders.
+
+        Respects `@__annotation(sql_attr.column("..."))` and `@__annotation(sql_attr.skip)`.
+        When `strict=False` (default), fields not referenced in the SQL (such as
+        auto-generated primary keys on `INSERT`) are skipped; set `strict=True`
+        to require every non-skipped field to match a placeholder.
+        """
+        var param_map = self._resolve_struct_param_map[T](strict=strict)
+        self._bind_struct_mapped(val, param_map)
+
+    def execute_many_structs[
+        T: AnyType
+    ](
+        mut self, items: Span[T, _], *, strict: Bool = False
+    ) raises SqliteError -> Int64:
+        """Execute this statement once per struct in `items`, resolving parameter names ONCE.
+        """
+        if len(items) == 0:
+            return Int64(0)
+        var param_map = self._resolve_struct_param_map[T](strict=strict)
+        var total_changes: Int64 = 0
+        for i in range(len(items)):
+            self.reset()
+            self._bind_struct_mapped(items[i], param_map)
+            self.run()
+            total_changes += Int64(self._api[].changes(self._db))
+        return total_changes
 
     @inline(.always)
     def bind_named[

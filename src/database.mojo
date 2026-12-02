@@ -265,6 +265,24 @@ struct Savepoint[origin: ImmOrigin](Movable):
         st.run()
         return self.changes()
 
+    def execute_struct[
+        T: AnyType
+    ](
+        self, sql: StringSpan, ref val: T, *, strict: Bool = False
+    ) raises SqliteError -> Int64:
+        var st = self.prepare(sql)
+        st.bind_struct(val, strict=strict)
+        st.run()
+        return self.changes()
+
+    def execute_many_structs[
+        T: AnyType
+    ](
+        self, sql: StringSpan, items: Span[T, _], *, strict: Bool = False
+    ) raises SqliteError -> Int64:
+        var st = self.prepare(sql)
+        return st.execute_many_structs(items, strict=strict)
+
     def query_all[
         T: Copyable & Deinitable, *Ts: AnyType
     ](self, sql: StringSpan, *args: *Ts) raises SqliteError -> List[T]:
@@ -448,6 +466,28 @@ struct Transaction[origin: ImmOrigin](Movable):
         st.bind_all(*args)
         st.run()
         return self.changes()
+
+    def execute_struct[
+        T: AnyType
+    ](
+        self, sql: StringSpan, ref val: T, *, strict: Bool = False
+    ) raises SqliteError -> Int64:
+        """Prepare, bind struct fields by name (`:col`/`@col`/`$col`), execute, and return `changes()`.
+        """
+        var st = self.prepare(sql)
+        st.bind_struct(val, strict=strict)
+        st.run()
+        return self.changes()
+
+    def execute_many_structs[
+        T: AnyType
+    ](
+        self, sql: StringSpan, items: Span[T, _], *, strict: Bool = False
+    ) raises SqliteError -> Int64:
+        """Prepare once and execute for every struct in `items`, returning total rows changed.
+        """
+        var st = self.prepare(sql)
+        return st.execute_many_structs(items, strict=strict)
 
     def query_all[
         T: Copyable & Deinitable, *Ts: AnyType
@@ -682,6 +722,28 @@ struct Database(Movable):
         st.bind_all(*args)
         st.run()
         return self.changes()
+
+    def execute_struct[
+        T: AnyType
+    ](
+        ref self, sql: StringSpan, ref val: T, *, strict: Bool = False
+    ) raises SqliteError -> Int64:
+        """Prepare, bind struct fields by name (`:col`/`@col`/`$col`), execute, and return `changes()`.
+        """
+        var st = self.prepare(sql)
+        st.bind_struct(val, strict=strict)
+        st.run()
+        return self.changes()
+
+    def execute_many_structs[
+        T: AnyType
+    ](
+        ref self, sql: StringSpan, items: Span[T, _], *, strict: Bool = False
+    ) raises SqliteError -> Int64:
+        """Prepare once and execute for every struct in `items`, returning total rows changed.
+        """
+        var st = self.prepare(sql)
+        return st.execute_many_structs(items, strict=strict)
 
     def query_all[
         T: Copyable & Deinitable, *Ts: AnyType
