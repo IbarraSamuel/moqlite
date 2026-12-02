@@ -19,10 +19,11 @@
 - [Comprehensive Examples](#comprehensive-examples)
   - [1. Opening Databases & Configuration (`OpenOptions`)](#1-opening-databases--configuration-openoptions)
   - [2. Parameter Binding (Variadic, Named, `Optional`, `Null`, `BLOB`)](#2-parameter-binding-variadic-named-optional-null-blob)
-  - [3. Querying & Compile-Time Struct Reflection](#3-querying--compile-time-struct-reflection)
+  - [3. Querying, Struct Reflection, `Tuple` Decoding & Struct Binding](#3-querying-struct-reflection-tuple-decoding--struct-binding)
   - [4. Streaming Rows & Zero-Copy Views](#4-streaming-rows--zero-copy-views)
-  - [5. RAII Transactions & Error Handling](#5-raii-transactions--error-handling)
-  - [6. High-Throughput Hot Loops (Prepared Reuse & `SQLITE_STATIC`)](#6-high-throughput-hot-loops-prepared-reuse--sqlite_static)
+  - [5. RAII Transactions, Nested Savepoints & Error Handling](#5-raii-transactions-nested-savepoints--error-handling)
+  - [6. Custom Types (`ToSql` / `FromSql`), Dynamic `SqlValue` & Maintenance](#6-custom-types-tosql--fromsql-dynamic-sqlvalue--maintenance)
+  - [7. High-Throughput Hot Loops (Prepared Reuse & `SQLITE_STATIC`)](#7-high-throughput-hot-loops-prepared-reuse--sqlite_static)
 - [Supported Type Mappings](#supported-type-mappings)
 - [Benchmarks](#benchmarks)
   - [Why `moqlite` Is Fast](#why-moqlite-is-fast)
@@ -35,13 +36,14 @@
 ## Features
 
 - **Zero per-call `dlsym` overhead**: All `sqlite3_*` C-ABI symbols are resolved **once** on `Database.open()` into an internal `_SqliteApi` function table, avoiding repeated dynamic linker locks and lookups in tight loops.
-- **Deterministic RAII lifecycles**: `Database`, `Statement`, and `Transaction` clean up via `__deinit__` (closing handles, finalizing statements, and automatically rolling back uncommitted transactions on scope exit, raised errors, or failed commits), plus explicit `db^.close()` for error-checked shutdown.
+- **Deterministic RAII lifecycles**: `Database`, `Statement`, `Transaction`, and nested `Savepoint` clean up via `__deinit__` (closing handles, finalizing statements, and automatically rolling back uncommitted transactions/savepoints on scope exit, raised errors, or failed commits), plus explicit `db^.close()` for error-checked shutdown.
 - **Structured `SqliteError` with extended codes**: Every fallible operation raises `SqliteError` capturing primary `code`, `extended_code` (e.g. `SQLITE_CONSTRAINT_UNIQUE`, `SQLITE_CONSTRAINT_FOREIGNKEY`), `operation`, and `message` at the point of failure—preserving error details even across RAII transaction rollbacks, while implicitly converting to Mojo's built-in `Error` in plain `raises` functions.
-- **Compile-time variadic parameter binding**: `db.execute(sql, a, b, c)` and `stmt.bind_all(a, b, c)` unroll heterogeneous bindings at compile time with zero boxing or heap allocation—including zero-copy `StaticString`/`StringLiteral` binding, allocation-free `StringSpan` binding, and direct `Span[Byte]` BLOB binding.
-- **Compile-time struct reflection**:
-  - `query_all[T]` / `query_one[T]` / `query_opt[T]` decode SQL columns positionally directly into `MaybeUninit[T]` with compile-time column-count checks, zero runtime column-name lookups, and exception-safe partial teardown.
-  - `query_all_by_name[T]` resolves SQL column names **once per statement** into a stack-allocated `Array[Int, N]` and supports `@__annotation(sql_attr.column("..."))` and `@__annotation(sql_attr.skip)`.
-- **Origin-tracked zero-copy reads**: Stream rows with `while case .Some(row) = stmt.try_next():` or `for row in stmt.rows():` (with `stmt.check_error()`) and borrow UTF-8 text or binary BLOBs directly from SQLite's internal buffers via `StringSpan` / `Span[Byte, origin]` tied to the statement's lifetime.
+- **Compile-time variadic & struct parameter binding**: `db.execute(sql, a, b, c)`, `stmt.bind_all(...)`, `db.execute_struct(sql, val)`, and `db.execute_many_structs(sql, Span(items))` unroll heterogeneous bindings at compile time with zero boxing—including zero-copy `StaticString`/`StringLiteral` binding, allocation-free `StringSpan` binding, and direct `Span[Byte]` BLOB binding.
+- **Compile-time struct & `Tuple` reflection**:
+  - `query_all[T]` / `query_one[T]` / `query_opt[T]` decode SQL columns positionally directly into `MaybeUninit[T]` for structs and `Tuple[...]` with compile-time column-count checks and exception-safe partial teardown.
+  - `query_all_by_name[T]` / `query_one_by_name[T]` / `query_opt_by_name[T]` and streaming `stmt.rows_by_name[T]()` resolve SQL column names **once per statement** into a stack-allocated `Array[Int, N]` and support `@__annotation(sql_attr.column("..."))` and `@__annotation(sql_attr.skip)`.
+- **Extensible types & dynamic values**: Implement `ToSql` / `FromSql` for custom domain types (works inside structs, `Tuple`s, and `Optional[T]`), or use the `SqlValue` union for schema-less queries.
+- **Origin-tracked zero-copy reads & SQLite maintenance**: Stream rows with `stmt.try_next()`, `stmt.try_next_as[T]()`, or `stmt.rows()` (with `stmt.check_error()`); inspect queries with `expanded_sql()`, `is_readonly()`, `is_busy()`, and `table_exists()`; run WAL checkpoints (`wal_checkpoint()`) and online backups (`backup_to()`).
 - **Zero-abstraction fast paths**: Reuse prepared statements (`reset()` / `clear_bindings()`), bind static buffers zero-copy (`unsafe_bind_text_static` / `unsafe_bind_blob_static`), and read columns directly from `Statement`.
 
 ---
@@ -273,13 +275,14 @@ def main() raises:
     print("Total assets:", db.query_scalar[Int64]("SELECT COUNT(*) FROM assets"))
 ```
 
-### 3. Querying & Compile-Time Struct Reflection
+### 3. Querying, Struct Reflection, `Tuple` Decoding & Struct Binding
 
-`moqlite` inspects your Mojo struct fields at compile time and writes decoded columns directly into `MaybeUninit[T]`.
+`moqlite` inspects your Mojo struct fields and `Tuple[...]` element types at compile time and writes decoded columns directly into `MaybeUninit[T]`.
 
-- **Positional decoding** (`query_all[T]`, `query_one[T]`, `query_opt[T]`) maps SQL columns `0..N-1` to non-skipped fields in declaration order with zero runtime column-name lookup.
-- **By-name decoding** (`query_all_by_name[T]`) supports arbitrary SQL column ordering and `@__annotation(sql_attr.column("..."))` renaming, resolving column indices **once per prepared statement**.
-- Fields annotated with `@__annotation(sql_attr.skip)` are skipped during decoding and default-initialized (their type must conform to `Defaultable`).
+- **Positional decoding** (`query_all[T]`, `query_one[T]`, `query_opt[T]`) maps SQL columns `0..N-1` to non-skipped struct fields or `Tuple[...]` elements with zero runtime column-name lookup.
+- **By-name decoding** (`query_all_by_name[T]`, `query_one_by_name[T]`, `query_opt_by_name[T]`, and streaming `stmt.rows_by_name[T]()`) supports arbitrary SQL column ordering and `@__annotation(sql_attr.column("..."))` renaming, resolving column indices **once per prepared statement**.
+- **Struct binding** (`execute_struct`, `execute_many_structs`, `stmt.bind_struct`) binds struct fields to matching `:name` / `@name` / `$name` placeholders using the same `sql_attr.column` and `sql_attr.skip` annotations (and resolves parameter indices once per batch in `execute_many_structs`).
+- Fields annotated with `@__annotation(sql_attr.skip)` are skipped during both decoding and binding, and default-initialized on decode (their type must conform to `Defaultable`).
 
 ```mojo
 from moqlite import Database, Null, sql_attr
@@ -319,6 +322,16 @@ def main() raises:
         Null(),
     )
 
+    # Bind structs by named placeholder (:product_name, :price, :note)
+    var batch = List[Product]()
+    batch.append(Product(0, String("Mouse"), 79.50, None, 0))
+    batch.append(Product(0, String("Monitor"), 399.00, String("4K"), 0))
+    _ = db.execute_many_structs(
+        "INSERT INTO products (product_name, price, note)"
+        " VALUES (:product_name, :price, :note)",
+        Span(batch),
+    )
+
     # Positional struct decoding (fastest — zero column-name lookup)
     var all_products = db.query_all[Product](
         "SELECT id, product_name, price, note FROM products ORDER BY id"
@@ -328,6 +341,15 @@ def main() raises:
     var premium = db.query_all_by_name[Product](
         "SELECT note, price, product_name, id FROM products WHERE price >= ?",
         100.0,
+    )
+    var by_name_one = db.query_one_by_name[Product](
+        "SELECT price, id, note, product_name FROM products WHERE id = ?",
+        Int64(1),
+    )
+
+    # Ad-hoc Tuple[...] decoding without defining a struct
+    var names_and_prices = db.query_all[Tuple[String, Float64]](
+        "SELECT product_name, price FROM products ORDER BY id"
     )
 
     # Single required row (raises if 0 or >1 rows)
@@ -344,7 +366,15 @@ def main() raises:
 
     # Single scalar value
     var total = db.query_scalar[Int64]("SELECT COUNT(*) FROM products")
-    print(len(all_products), len(premium), one.name, Bool(maybe), total)
+    print(
+        len(all_products),
+        len(premium),
+        by_name_one.name,
+        len(names_and_prices),
+        one.name,
+        Bool(maybe),
+        total,
+    )
 ```
 
 > **Note on `NULL` safety:** Decoding a SQL `NULL` into a non-`Optional` field raises a descriptive `Error` and automatically destroys any fields already initialized in the partial struct before unwinding.
@@ -393,9 +423,9 @@ def main() raises:
     stmt.check_error()
 ```
 
-### 5. RAII Transactions & Error Handling
+### 5. RAII Transactions, Nested Savepoints & Error Handling
 
-`db.transaction(mode)` returns a linear RAII `Transaction` guard supporting `.deferred`, `.immediate` (default), and `.exclusive`.
+`db.transaction(mode)` returns a linear RAII `Transaction` guard supporting `.deferred`, `.immediate` (default), and `.exclusive`. For nested transactions (or composable helper functions that may run inside an existing transaction), use `tx.savepoint("name")` / `db.savepoint("name")` / `sp.savepoint("nested")`, which return an RAII `Savepoint` guard that rolls back and releases on scope exit unless `sp^.release()` (or `sp^.commit()`) is called.
 
 - Calling `tx^.commit()` or `tx^.rollback()` consumes `tx` (`deinit self`) and executes `COMMIT;` or `ROLLBACK;`.
 - If `tx` goes out of scope without committing (for example, on an early return or raised error), `__deinit__` automatically executes `ROLLBACK;`.
@@ -469,7 +499,51 @@ def main() raises:
             )
 ```
 
-### 6. High-Throughput Hot Loops (Prepared Reuse & `SQLITE_STATIC`)
+### 6. Custom Types (`ToSql` / `FromSql`), Dynamic `SqlValue` & Maintenance
+
+Implement `ToSql` and/or `FromSql` on custom domain types to bind and decode them seamlessly everywhere (standalone queries, `Optional[T]`, `Tuple[...]`, and struct reflection), or use `SqlValue` for dynamic schemas.
+
+```mojo
+from moqlite import (
+    CheckpointMode,
+    Database,
+    FromSql,
+    SQLITE_MISMATCH,
+    SqlValue,
+    SqliteError,
+    ToSql,
+)
+
+@fieldwise_init
+struct Role(Copyable, Equatable, FromSql, Movable, ToSql):
+    var name: String
+
+    def to_sql(self) raises SqliteError -> SqlValue:
+        return SqlValue.text(self.name.copy())
+
+    @staticmethod
+    def from_sql(val: SqlValue) raises SqliteError -> Role:
+        if case .text(ref s) = val:
+            return Role(s.copy())
+        raise SqliteError.library("Role", String("expected TEXT"), code=SQLITE_MISMATCH)
+
+def main() raises:
+    var db = Database.open_in_memory()
+    db.exec("CREATE TABLE staff (id INTEGER PRIMARY KEY, role TEXT NOT NULL);")
+    _ = db.execute("INSERT INTO staff (role) VALUES (?)", Role(String("admin")))
+
+    # Decode custom type or dynamic SqlValue
+    var r = db.query_scalar[Role]("SELECT role FROM staff WHERE id = 1")
+    var dyn = db.query_scalar[SqlValue]("SELECT role FROM staff WHERE id = 1")
+    print(r.name, dyn)
+
+    # Snapshot in-memory DB to another Database via SQLite's online Backup API
+    var copy_db = Database.open_in_memory()
+    db.backup_to(copy_db)
+    print("Table exists in backup:", copy_db.table_exists("staff"))
+```
+
+### 7. High-Throughput Hot Loops (Prepared Reuse & `SQLITE_STATIC`)
 
 For maximum write/read throughput, prepare a `Statement` once outside the loop, wrap batch writes in a single `Transaction`, reuse the statement via `reset()`, and optionally use `unsafe_bind_text_static` / `unsafe_bind_blob_static` (`SQLITE_STATIC`) to avoid SQLite copying input buffers.
 
@@ -527,6 +601,9 @@ def main() raises:
 | `List[Byte]`, `Span[Byte, _]` | `BLOB` | Yes | `List[Byte]` (zero-copy via `get_blob_bytes` / `column_blob_bytes`) |
 | `Optional[T]` (any supported `T`) | `T` or `NULL` | Yes | Yes |
 | `Null`, `None` (`NoneType`) | `NULL` | Yes | — |
+| `SqlValue` | Any of the 5 storage classes | Yes | Yes (`row.get_value`, `query_all[SqlValue]`) |
+| Custom `ToSql` / `FromSql` types | Defined by `to_sql()` / `from_sql()` | Yes (`ToSql`) | Yes (`FromSql`) |
+| `Tuple[T0, T1, ...]` | Multi-column positional row | — | Yes (`query_*[Tuple[...]]`, `row.as_tuple`) |
 
 ---
 
@@ -567,19 +644,23 @@ All public symbols are re-exported from the top-level `moqlite` module:
 
 | Type | Key Methods |
 | --- | --- |
-| `Database` | `open(url, options)`, `open_in_memory()`, `close()`, `exec(sql)`, `prepare(sql)`, `execute(sql, *args)`, `query_all[T]`, `query_all_by_name[T]`, `query_one[T]`, `query_opt[T]`, `query_scalar[T]`, `transaction(mode)`, `begin_immediate()`, `commit()`, `rollback()`, `last_insert_rowid()`, `changes()`, `total_changes()`, `in_transaction()`, `errcode()`, `extended_errcode()`, `errmsg()`, `sqlite_version()` |
-| `Transaction[origin]` | `commit()`, `rollback()`, `prepare(sql)`, `execute(sql, *args)`, `query_all[T]`, `query_one[T]`, `query_opt[T]`, `query_scalar[T]`, `last_insert_rowid()`, `changes()` |
-| `Statement[origin]` | `reset()`, `clear_bindings()`, `parameter_count()`, `parameter_index(name)`, `bind[T](idx, val)`, `bind_all(*args)`, `bind_named(name, val)`, `bind_int64`, `bind_int`, `bind_float64`, `bind_bool`, `bind_null`, `bind_text`, `bind_blob`, `bind_optional_int64`, `bind_optional_text`, `unsafe_bind_text_static`, `unsafe_bind_blob_static`, `step()`, `run()`, `try_next()`, `row()`, `rows()`, `last_error()`, `check_error()`, `column_count()`, `column_type(col)`, `column_is_null(col)`, `column_int64`, `column_int`, `column_float64`, `column_bool`, `column_str`, `column_bytes`, `column_text`, `column_blob_bytes`, `column_blob`, `column_optional_int64`, `column_optional_text`, `query_all[T]`, `query_all_by_name[T]`, `query_one[T]`, `query_opt[T]` |
-| `Row[origin]` | `column_count()`, `column_type(col)`, `column_name(col)`, `is_null(col)`, `get_int64`, `get_int`, `get_float64`, `get_bool`, `get_str`, `get_bytes`, `get_blob_bytes`, `get[T](col)`, `get[T](name)`, `as_struct[T]()`, `as_struct_by_name[T]()` |
-| `RowIter` | Streaming `Iterable` / `Iterator` returned by `stmt.rows()`, with `error()` and `check()` |
+| `Database` | `open(url, options)`, `open_in_memory()`, `close()`, `exec(sql)`, `prepare(sql)`, `execute(sql, *args)`, `execute_struct`, `execute_many_structs`, `query_all[T]`, `query_all_by_name[T]`, `query_one[T]`, `query_one_by_name[T]`, `query_opt[T]`, `query_opt_by_name[T]`, `query_scalar[T]`, `transaction(mode)`, `savepoint(name)`, `begin_immediate()`, `commit()`, `rollback()`, `table_exists(name)`, `wal_checkpoint(mode, db_name)`, `backup_to(dest)`, `interrupt()`, `last_insert_rowid()`, `changes()`, `total_changes()`, `in_transaction()`, `errcode()`, `extended_errcode()`, `errmsg()`, `sqlite_version()` |
+| `Transaction[origin]` | `commit()`, `rollback()`, `savepoint(name)`, `exec(sql)`, `prepare(sql)`, `execute(sql, *args)`, `execute_struct`, `execute_many_structs`, `query_all[T]`, `query_all_by_name[T]`, `query_one[T]`, `query_one_by_name[T]`, `query_opt[T]`, `query_opt_by_name[T]`, `query_scalar[T]`, `last_insert_rowid()`, `changes()`, `total_changes()`, `errcode()`, `extended_errcode()`, `errmsg()` |
+| `Savepoint[origin]` | `release()`, `commit()`, `rollback()`, `savepoint(name)`, `exec(sql)`, `prepare(sql)`, `execute(sql, *args)`, `execute_struct`, `execute_many_structs`, `query_*`, `last_insert_rowid()`, `changes()`, `total_changes()`, `errcode()`, `extended_errcode()`, `errmsg()` |
+| `Statement[origin]` | `reset()`, `clear_bindings()`, `parameter_count()`, `parameter_index(name)`, `is_readonly()`, `is_busy()`, `expanded_sql()`, `bind[T](idx, val)`, `bind_all(*args)`, `bind_named(name, val)`, `bind_struct(val, strict)`, `execute_many_structs(items, strict)`, `bind_int64`, `bind_int`, `bind_float64`, `bind_bool`, `bind_null`, `bind_text`, `bind_blob`, `bind_optional_int64`, `bind_optional_text`, `unsafe_bind_text_static`, `unsafe_bind_blob_static`, `step()`, `run()`, `try_next()`, `try_next_as[T]()`, `row()`, `rows()`, `rows_by_name[T]()`, `last_error()`, `check_error()`, `column_count()`, `column_name(col)`, `column_names()`, `column_type(col)`, `column_is_null(col)`, `column_value(col)`, `column_int64`, `column_int`, `column_float64`, `column_bool`, `column_str`, `column_bytes`, `column_text`, `column_blob_bytes`, `column_blob`, `column_optional_int64`, `column_optional_text`, `query_all[T]`, `query_all_by_name[T]`, `query_one[T]`, `query_one_by_name[T]`, `query_opt[T]`, `query_opt_by_name[T]`, `query_scalar[T]` |
+| `Row[origin]` | `column_count()`, `column_type(col)`, `column_name(col)`, `column_index(name)`, `is_null(col)`, `get_int64`, `get_int`, `get_float64`, `get_bool`, `get_str`, `get_text`, `get_bytes`, `get_blob_bytes`, `get_blob`, `get_optional_int64`, `get_optional_float64`, `get_optional_bool`, `get_optional_text`, `get_value(col\|name)`, `get[T](col\|name)`, `as_tuple[T]()`, `as_struct[T]()`, `as_struct_by_name[T]()` |
+| `RowIter` / `MappedRowReader` | Streaming row iterator (`stmt.rows()`, with `error()` / `check()`) and one-time column-mapped struct reader (`stmt.rows_by_name[T]()`, with `try_next()`) |
+| `SqlValue` / `ToSql` / `FromSql` | Dynamic 5-class SQLite union (`null`, `integer`, `float`, `text`, `blob`) and opt-in conversion traits for custom Mojo types |
 | `SqliteError` | Structured error (`code`, `extended_code`, `operation`, `message`) with `is_constraint()`, `is_unique_violation()`, `is_foreign_key_violation()`, `is_not_null_violation()`, `is_busy()`, `is_readonly()`, `is_misuse()` |
 
 ### Configuration, Annotations & Constants
 
 - **`OpenOptions`**: `read_only`, `create`, `uri`, `thread_mode`, `foreign_keys`, `busy_timeout_ms`, `journal_mode`, `synchronous`, `library_path`; presets `OpenOptions.read_only_defaults()` and `OpenOptions.in_memory_defaults()`.
+- **`CheckpointResult`**: `log_frames`, `checkpointed_frames` returned by `Database.wal_checkpoint()`.
 - **Enums**:
   - `TransactionMode`: `.deferred`, `.immediate`, `.exclusive`
   - `ThreadMode`: `.default`, `.no_mutex`, `.full_mutex`
+  - `CheckpointMode`: `.passive`, `.full`, `.restart`, `.truncate`
   - `JournalMode`: `.delete`, `.truncate`, `.persist`, `.memory`, `.wal`, `.off`
   - `Synchronous`: `.off`, `.normal`, `.full`, `.extra`
   - `ColumnType`: `.integer`, `.float`, `.text`, `.blob`, `.null`
@@ -622,11 +703,12 @@ moqlite/
 ├── src/
 │   ├── __init__.mojo     # Public package exports
 │   ├── ffi.mojo          # Cached C-ABI symbol table (_SqliteApi) & libsqlite3 loader
-│   ├── constants.mojo    # SQLite constants, enums, OpenOptions, Null
+│   ├── constants.mojo    # SQLite constants, enums, OpenOptions, CheckpointResult, Null
 │   ├── error.mojo        # Structured SqliteError with primary & extended codes
-│   ├── database.mojo     # Database connection & RAII Transaction guard
-│   ├── statement.mojo    # Statement binding, reuse, stepping, try_next & RowIter
-│   ├── row.mojo          # Row zero-copy view & compile-time struct reflection
+│   ├── value.mojo        # Dynamic SqlValue union & ToSql/FromSql traits
+│   ├── database.mojo     # Database connection, RAII Transaction & nested Savepoint
+│   ├── statement.mojo    # Statement binding, bind_struct, stepping, try_next & readers
+│   ├── row.mojo          # Row zero-copy view, Tuple & compile-time struct reflection
 │   └── attr.mojo         # @__annotation(sql_attr.column / sql_attr.skip)
 └── tests/
     ├── test_core.mojo        # Core FFI, types, BLOBs, reuse, named params, FK cascade
