@@ -12,6 +12,7 @@ from .attr import _field_column_name, _field_is_skipped, _write_skipped_default
 from .constants import ColumnType, SQLITE_MISMATCH, SQLITE_NULL
 from .error import SqliteError
 from .ffi import _SqliteApi
+from .value import FromSql, SqlValue
 
 
 comptime _is_sql_scalar[T: AnyType]: Bool = (
@@ -30,7 +31,9 @@ comptime _is_sql_scalar[T: AnyType]: Bool = (
     or T == Float32
     or T == String
     or T == List[Byte]
+    or T == SqlValue
     or reflect[T].base_name() == "Optional"
+    or conforms_to(T, FromSql)
 )
 
 
@@ -104,12 +107,44 @@ def _col_blob_bytes[
     )
 
 
+def _decode_sql_value(api: _SqliteApi, stmt: Int, col: Int) -> SqlValue:
+    """Decode column `col` dynamically into a `SqlValue` matching its SQLite storage class.
+    """
+    var ctype = ColumnType.from_raw(api.column_type(stmt, c_int(col)))
+    match ctype:
+        case .integer:
+            return SqlValue.integer(api.column_int64(stmt, c_int(col)))
+        case .float:
+            return SqlValue.float(api.column_double(stmt, c_int(col)))
+        case .text:
+            var b = _col_bytes[ImmUntrackedOrigin](api, stmt, col)
+            if len(b) == 0:
+                return SqlValue.text(String(""))
+            return SqlValue.text(String(StringSpan(unsafe_from_utf8=b)))
+        case .blob:
+            var b = _col_blob_bytes[ImmUntrackedOrigin](api, stmt, col)
+            var n = len(b)
+            var out = List[Byte](capacity=n)
+            if n > 0:
+                out.resize(unsafe_uninit_length=n)
+                unsafe_memcpy(
+                    dest=out.unsafe_ptr(), src=b.unsafe_ptr(), count=n
+                )
+            return SqlValue.blob(out^)
+        case .null:
+            return SqlValue.null()
+
+
 def _decode_column[
     T: Movable & Deinitable
 ](api: _SqliteApi, stmt: Int, col: Int) raises SqliteError -> T:
     """Decode SQLite column `col` into Mojo type `T` at compile time."""
     comptime r = reflect[T]
     comptime bname = r.base_name()
+
+    comptime if T == SqlValue:
+        var sv = _decode_sql_value(api, stmt, col)
+        return rebind_var[T](sv^)
 
     comptime if bname == "Optional":
         comptime assert conforms_to(T, EnumLike)
@@ -180,10 +215,72 @@ def _decode_column[
             out.resize(unsafe_uninit_length=n)
             unsafe_memcpy(dest=out.unsafe_ptr(), src=b.unsafe_ptr(), count=n)
         return rebind_var[T](out^)
+    elif conforms_to(T, FromSql):
+        comptime FromT = downcast[T, FromSql]
+        var sv = _decode_sql_value(api, stmt, col)
+        return rebind_var[T](FromT.from_sql(sv))
     else:
         comptime assert False, String(
             t"moqlite: unsupported column target type '{r.name()}'"
         )
+
+
+def _destroy_partial_tuple[
+    T: Movable
+](mut storage: MaybeUninit[T], initialized_elems: Int):
+    comptime assert conforms_to(T, __TupleLike)
+    comptime TupT = downcast[T, __TupleLike]
+    comptime ET = TypeList[Trait=AnyType, TupT.__element_types]()
+    var ptr = storage.unsafe_ptr()
+    comptime for ei in reversed(range(ET.length)):
+        comptime ElemT = ET[ei]
+        comptime assert conforms_to(ElemT, Deinitable)
+        if initialized_elems > ei:
+            ref elem = rebind[TupT](ptr[]).__getitem_param__[ei]()
+            Pointer(to=elem).unsafe_deinit_pointee()
+
+
+def _decode_tuple[
+    T: Movable & Deinitable
+](api: _SqliteApi, stmt: Int) raises SqliteError -> T:
+    """Zero-overhead positional `Tuple[...]` decode directly into `MaybeUninit[T]`.
+    """
+    comptime assert conforms_to(T, __TupleLike)
+    comptime TupT = downcast[T, __TupleLike]
+    comptime ET = TypeList[Trait=AnyType, TupT.__element_types]()
+    comptime expected_cols = ET.length
+
+    var actual_cols = Int(api.column_count(stmt))
+    if actual_cols < expected_cols:
+        raise SqliteError.library(
+            "decode",
+            String(
+                t"Column count mismatch for Tuple: expected at least"
+                t" {expected_cols} columns, got {actual_cols}."
+            ),
+            code=SQLITE_MISMATCH,
+        )
+
+    var storage = MaybeUninit[T]()
+    var ptr = storage.unsafe_ptr()
+    var init_count = 0
+
+    try:
+        comptime for ei in range(expected_cols):
+            comptime ElemT = ET[ei]
+            comptime assert conforms_to(ElemT, Movable & Deinitable)
+            comptime ElemMD = downcast[ElemT, Movable & Deinitable]
+            ref elem_ref = rebind[TupT](ptr[]).__getitem_param__[ei]()
+            var eptr = Pointer(to=elem_ref).unsafe_bitcast[ElemMD]()
+            var val = _decode_column[ElemMD](api, stmt, ei)
+            eptr.unsafe_write(val^)
+            init_count += 1
+    except err:
+        _destroy_partial_tuple(storage, init_count)
+        storage^.unsafe_forget()
+        raise err^
+
+    return storage^.unsafe_assume_init()
 
 
 def _non_skipped_field_count[T: AnyType]() -> Int:
@@ -479,6 +576,25 @@ struct Row[origin: ImmOrigin](
                 String(t"Column '{name}' not found in result row."),
             )
         return _decode_column[T](self._api[], self._stmt, c)
+
+    @inline(.always)
+    def get_value(self, col: Int) -> SqlValue:
+        """Decode column `col` dynamically into a `SqlValue`."""
+        return _decode_sql_value(self._api[], self._stmt, col)
+
+    def get_value(self, name: StringSpan) raises SqliteError -> SqlValue:
+        """Decode column by SQL name dynamically into a `SqlValue`."""
+        guard case .Some(c) = self.column_index(name) else:
+            raise SqliteError.library(
+                "row.get_value",
+                String(t"Column '{name}' not found in result row."),
+            )
+        return _decode_sql_value(self._api[], self._stmt, c)
+
+    @inline(.always)
+    def as_tuple[T: Movable & Deinitable](self) raises SqliteError -> T:
+        """Decode this row positionally into `Tuple[...]`."""
+        return _decode_tuple[T](self._api[], self._stmt)
 
     @inline(.always)
     def as_struct[T: Movable & Deinitable](self) raises SqliteError -> T:

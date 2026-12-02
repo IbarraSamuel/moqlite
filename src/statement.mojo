@@ -27,11 +27,14 @@ from .row import (
     _col_bytes,
     _col_is_null,
     _decode_column,
+    _decode_sql_value,
     _decode_struct_mapped,
     _decode_struct_positional,
+    _decode_tuple,
     _is_sql_scalar,
     _resolve_struct_column_map,
 )
+from .value import SqlValue, ToSql
 
 
 struct _ZeroCopyStringGrabber(Writer):
@@ -501,6 +504,19 @@ struct Statement[origin: ImmOrigin](Movable):
             self.bind_blob(index, sp)
         elif T == Null or T == NoneType:
             self.bind_null(index)
+        elif T == SqlValue:
+            ref sv = rebind[SqlValue](val)
+            match sv:
+                case .null():
+                    self.bind_null(index)
+                case .integer(v):
+                    self.bind_int64(index, v)
+                case .float(v):
+                    self.bind_float64(index, v)
+                case .text(ref s):
+                    self.bind_text(index, s.as_bytes())
+                case .blob(ref b):
+                    self.bind_blob(index, Span(b))
         elif bname == "Optional":
             comptime assert conforms_to(T, Boolable & EnumLike)
             ref opt = rebind[downcast[T, Boolable & EnumLike]](val)
@@ -510,6 +526,9 @@ struct Statement[origin: ImmOrigin](Movable):
                 ref pt = opt._unsafe_get_enum_payload[1]()
                 comptime assert conforms_to(type_of(pt), __TupleLike)
                 self.bind(index, pt[0])
+        elif conforms_to(T, ToSql):
+            var sv = rebind[downcast[T, ToSql]](val).to_sql()
+            self.bind(index, sv)
         else:
             comptime assert False, String(
                 t"moqlite: cannot bind unsupported type '{r.name()}'"
@@ -688,6 +707,8 @@ struct Statement[origin: ImmOrigin](Movable):
             return None
         comptime if _is_sql_scalar[T]:
             return _decode_column[T](self._api[], self._stmt, 0)
+        elif conforms_to(T, __TupleLike):
+            return _decode_tuple[T](self._api[], self._stmt)
         else:
             return _decode_struct_positional[T](self._api[], self._stmt)
 
@@ -820,17 +841,24 @@ struct Statement[origin: ImmOrigin](Movable):
             unsafe_memcpy(dest=out.unsafe_ptr(), src=b.unsafe_ptr(), count=n)
         return out^
 
+    @inline(.always)
+    def column_value(self, col: Int) -> SqlValue:
+        """Decode column `col` dynamically into a `SqlValue`."""
+        return _decode_sql_value(self._api[], self._stmt, col)
+
     # --- High-Level Typed Query Extraction ---
 
     def query_all[
         T: Copyable & Deinitable
     ](mut self) raises SqliteError -> List[T]:
-        """Collect all rows into `List[T]` using zero-overhead positional struct decoding.
+        """Collect all rows into `List[T]` using zero-overhead positional decoding (scalar, `Tuple`, or struct).
         """
         var out = List[T]()
         while self.step():
             comptime if _is_sql_scalar[T]:
                 out.append(_decode_column[T](self._api[], self._stmt, 0))
+            elif conforms_to(T, __TupleLike):
+                out.append(_decode_tuple[T](self._api[], self._stmt))
             else:
                 out.append(
                     _decode_struct_positional[T](self._api[], self._stmt)
@@ -856,11 +884,14 @@ struct Statement[origin: ImmOrigin](Movable):
     def query_opt[
         T: Movable & Deinitable
     ](mut self) raises SqliteError -> Optional[T]:
-        """Fetch the first row decoded as `T`, or `None` if no rows."""
+        """Fetch the first row decoded as `T` (scalar, `Tuple`, or struct), or `None` if no rows.
+        """
         if not self.step():
             return None
         comptime if _is_sql_scalar[T]:
             return _decode_column[T](self._api[], self._stmt, 0)
+        elif conforms_to(T, __TupleLike):
+            return _decode_tuple[T](self._api[], self._stmt)
         else:
             return _decode_struct_positional[T](self._api[], self._stmt)
 
