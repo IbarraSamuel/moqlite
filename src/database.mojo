@@ -123,6 +123,220 @@ def _normalize_sqlite_path(database_url: StringSpan) -> Tuple[String, Bool]:
     return (String(s), False)
 
 
+def _quote_sql_ident(name: StringSpan) raises SqliteError -> String:
+    """Validate and double-quote a SQLite identifier (escaping `"` as `""`)."""
+    var bytes = name.as_bytes()
+    if len(bytes) == 0:
+        raise SqliteError.library(
+            "savepoint", String("Savepoint name must not be empty.")
+        )
+    for b in bytes:
+        if b == Byte(0):
+            raise SqliteError.library(
+                "savepoint",
+                String("Savepoint name must not contain NUL bytes."),
+            )
+    var out = String('"')
+    for cp in name.codepoint_slices():
+        if cp == '"':
+            out += '""'
+        else:
+            out += cp
+    out += '"'
+    return out^
+
+
+struct Savepoint[origin: ImmOrigin](Movable):
+    """RAII SQLite savepoint guard supporting nested transactions.
+
+    Automatically executes `ROLLBACK TO SAVEPOINT ...; RELEASE SAVEPOINT ...;`
+    on scope exit unless `sp^.release()` (or `sp^.commit()`) is called.
+    """
+
+    var _api: Pointer[_SqliteApi, Self.origin]
+    var _db: Int
+    var _quoted_name: String
+    var _active: Bool
+
+    def __init__(
+        out self,
+        api: Pointer[_SqliteApi, Self.origin],
+        db: Int,
+        name: StringSpan,
+    ) raises SqliteError:
+        self._api = api
+        self._db = db
+        self._quoted_name = _quote_sql_ident(name)
+        self._active = False
+        var sql_c = String(t"SAVEPOINT {self._quoted_name};")
+        var rc = api[].exec(
+            db, sql_c.as_c_string_span().ptr(), Int(0), Int(0), Int(0)
+        )
+        if rc != SQLITE_OK:
+            raise _db_error(api[], db, rc, "savepoint")
+        self._active = True
+
+    def __deinit__(deinit self):
+        if self._active:
+            var sql_c = String(
+                t"ROLLBACK TO SAVEPOINT {self._quoted_name};"
+                t" RELEASE SAVEPOINT {self._quoted_name};"
+            )
+            _ = self._api[].exec(
+                self._db, sql_c.as_c_string_span().ptr(), Int(0), Int(0), Int(0)
+            )
+
+    def release(deinit self) raises SqliteError:
+        """Release (commit) this savepoint (`deinit self` skips `__deinit__` rollback).
+
+        If `RELEASE SAVEPOINT` fails (for example, on a deferred constraint),
+        rolls back and releases the savepoint before raising the original error.
+        """
+        if not self._active:
+            return
+        var sql_c = String(t"RELEASE SAVEPOINT {self._quoted_name};")
+        var rc = self._api[].exec(
+            self._db, sql_c.as_c_string_span().ptr(), Int(0), Int(0), Int(0)
+        )
+        if rc != SQLITE_OK:
+            var err = _db_error(self._api[], self._db, rc, "release")
+            var rb_c = String(
+                t"ROLLBACK TO SAVEPOINT {self._quoted_name};"
+                t" RELEASE SAVEPOINT {self._quoted_name};"
+            )
+            _ = self._api[].exec(
+                self._db, rb_c.as_c_string_span().ptr(), Int(0), Int(0), Int(0)
+            )
+            raise err^
+
+    def commit(deinit self) raises SqliteError:
+        """Alias for `release()` for parity with `Transaction.commit()`."""
+        self^.release()
+
+    def rollback(deinit self) raises SqliteError:
+        """Explicitly roll back to and release this savepoint."""
+        if not self._active:
+            return
+        var sql_c = String(
+            t"ROLLBACK TO SAVEPOINT {self._quoted_name};"
+            t" RELEASE SAVEPOINT {self._quoted_name};"
+        )
+        var rc = self._api[].exec(
+            self._db, sql_c.as_c_string_span().ptr(), Int(0), Int(0), Int(0)
+        )
+        if rc != SQLITE_OK:
+            raise _db_error(self._api[], self._db, rc, "rollback_savepoint")
+
+    def savepoint(
+        self, name: StringSpan
+    ) raises SqliteError -> Savepoint[Self.origin]:
+        """Start a nested RAII savepoint inside this savepoint."""
+        return Savepoint[Self.origin](self._api, self._db, name)
+
+    def exec(self, sql: StringSpan) raises SqliteError:
+        var sql_c = String(sql)
+        var rc = self._api[].exec(
+            self._db,
+            sql_c.as_c_string_span().ptr(),
+            Int(0),
+            Int(0),
+            Int(0),
+        )
+        if rc != SQLITE_OK:
+            raise _db_error(self._api[], self._db, rc, "exec")
+
+    @inline(.always)
+    def prepare(
+        self, sql: Span[Byte, _]
+    ) raises SqliteError -> Statement[Self.origin]:
+        return _prepare_stmt(self._api, self._db, sql)
+
+    @inline(.always)
+    def prepare(
+        self, sql: StringSpan
+    ) raises SqliteError -> Statement[Self.origin]:
+        return self.prepare(sql.as_bytes())
+
+    def execute[
+        *Ts: AnyType
+    ](self, sql: StringSpan, *args: *Ts) raises SqliteError -> Int64:
+        var st = self.prepare(sql)
+        st.bind_all(*args)
+        st.run()
+        return self.changes()
+
+    def query_all[
+        T: Copyable & Deinitable, *Ts: AnyType
+    ](self, sql: StringSpan, *args: *Ts) raises SqliteError -> List[T]:
+        var st = self.prepare(sql)
+        st.bind_all(*args)
+        return st.query_all[T]()
+
+    def query_all_by_name[
+        T: Copyable & Deinitable, *Ts: AnyType
+    ](self, sql: StringSpan, *args: *Ts) raises SqliteError -> List[T]:
+        var st = self.prepare(sql)
+        st.bind_all(*args)
+        return st.query_all_by_name[T]()
+
+    def query_opt[
+        T: Movable & Deinitable, *Ts: AnyType
+    ](self, sql: StringSpan, *args: *Ts) raises SqliteError -> Optional[T]:
+        var st = self.prepare(sql)
+        st.bind_all(*args)
+        return st.query_opt[T]()
+
+    def query_opt_by_name[
+        T: Movable & Deinitable, *Ts: AnyType
+    ](self, sql: StringSpan, *args: *Ts) raises SqliteError -> Optional[T]:
+        var st = self.prepare(sql)
+        st.bind_all(*args)
+        return st.query_opt_by_name[T]()
+
+    def query_one[
+        T: Movable & Deinitable, *Ts: AnyType
+    ](self, sql: StringSpan, *args: *Ts) raises SqliteError -> T:
+        var st = self.prepare(sql)
+        st.bind_all(*args)
+        return st.query_one[T]()
+
+    def query_one_by_name[
+        T: Movable & Deinitable, *Ts: AnyType
+    ](self, sql: StringSpan, *args: *Ts) raises SqliteError -> T:
+        var st = self.prepare(sql)
+        st.bind_all(*args)
+        return st.query_one_by_name[T]()
+
+    def query_scalar[
+        T: Movable & Deinitable, *Ts: AnyType
+    ](self, sql: StringSpan, *args: *Ts) raises SqliteError -> T:
+        return self.query_one[T](sql, *args)
+
+    @inline(.always)
+    def last_insert_rowid(self) -> Int64:
+        return self._api[].last_insert_rowid(self._db)
+
+    @inline(.always)
+    def changes(self) -> Int64:
+        return Int64(self._api[].changes(self._db))
+
+    @inline(.always)
+    def total_changes(self) -> Int64:
+        return Int64(self._api[].total_changes(self._db))
+
+    @inline(.always)
+    def errmsg(self) -> String:
+        return String(unsafe_from_utf8_ptr=self._api[].errmsg(self._db))
+
+    @inline(.always)
+    def errcode(self) -> Int32:
+        return Int32(self._api[].errcode(self._db))
+
+    @inline(.always)
+    def extended_errcode(self) -> Int32:
+        return Int32(self._api[].extended_errcode(self._db))
+
+
 struct Transaction[origin: ImmOrigin](Movable):
     """RAII SQLite transaction guard that automatically rolls back on drop unless committed.
 
@@ -191,6 +405,12 @@ struct Transaction[origin: ImmOrigin](Movable):
         )
         if rc != SQLITE_OK:
             raise _db_error(self._api[], self._db, rc, "rollback")
+
+    def savepoint(
+        self, name: StringSpan
+    ) raises SqliteError -> Savepoint[Self.origin]:
+        """Start a nested RAII savepoint inside this transaction."""
+        return Savepoint[Self.origin](self._api, self._db, name)
 
     def exec(self, sql: StringSpan) raises SqliteError:
         """Execute one or more semicolon-separated SQL statements within this transaction.
@@ -531,6 +751,15 @@ struct Database(Movable):
         """
         return Transaction[origin_of(self._api)](
             Pointer(to=self._api), self._db, mode
+        )
+
+    def savepoint(
+        ref self, name: StringSpan
+    ) raises SqliteError -> Savepoint[origin_of(self._api)]:
+        """Start an RAII savepoint (safe both outside and inside an active transaction).
+        """
+        return Savepoint[origin_of(self._api)](
+            Pointer(to=self._api), self._db, name
         )
 
     def begin_immediate(self) raises SqliteError:
