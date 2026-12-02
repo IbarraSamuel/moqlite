@@ -33,6 +33,28 @@ from .row import (
 )
 
 
+struct _ZeroCopyStringGrabber(Writer):
+    """Extracts a byte span from `StringSpan`/`StringLiteral` without heap allocation.
+    """
+
+    var bytes: Span[Byte, ImmUntrackedOrigin]
+
+    @inline(.always)
+    def __init__(out self):
+        self.bytes = Span[Byte, ImmUntrackedOrigin](
+            unsafe_ptr=ImmPointer[Byte, ImmUntrackedOrigin].unsafe_dangling(),
+            length=0,
+        )
+
+    @inline(.always)
+    def write_string(mut self, string: StringSpan):
+        var b = string.as_bytes()
+        self.bytes = Span[Byte, ImmUntrackedOrigin](
+            unsafe_ptr=b.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin](),
+            length=len(b),
+        )
+
+
 struct RowIter[stmt_origin: MutOrigin, api_origin: ImmOrigin](
     Copyable,
     ImplicitlyCopyable,
@@ -148,12 +170,26 @@ struct Statement[origin: ImmOrigin](Movable):
     def parameter_index(self, name: StringSpan) raises SqliteError -> Int:
         """Look up 1-based parameter index for a named placeholder (e.g. `:id`, `@name`, `$x`).
         """
-        var name_c = String(name)
-        var idx = Int(
-            self._api[].bind_parameter_index(
-                self._stmt, name_c.as_c_string_span().ptr()
+        var bytes = name.as_bytes()
+        var n = len(bytes)
+        var idx: Int
+        if n < 128:
+            var buf = Array[Byte, 128](uninitialized=True)
+            if n > 0:
+                unsafe_memcpy(
+                    dest=buf.unsafe_ptr(), src=bytes.unsafe_ptr(), count=n
+                )
+            buf[n] = Byte(0)
+            idx = Int(
+                self._api[].bind_parameter_index(self._stmt, buf.unsafe_ptr())
             )
-        )
+        else:
+            var name_c = String(name)
+            idx = Int(
+                self._api[].bind_parameter_index(
+                    self._stmt, name_c.as_c_string_span().ptr()
+                )
+            )
         if idx == 0:
             raise SqliteError.library(
                 "parameter_index",
@@ -401,13 +437,34 @@ struct Statement[origin: ImmOrigin](Movable):
         elif T == String:
             self.bind_text(index, rebind[String](val).as_bytes())
         elif T == StaticString:
-            self.bind_text(index, rebind[StaticString](val).as_bytes())
-        elif bname == "StringSpan" or bname == "StringLiteral":
+            self.unsafe_bind_text_static(index, rebind[StaticString](val))
+        elif bname == "StringLiteral":
             comptime assert conforms_to(T, Writable)
-            var s = String(rebind[downcast[T, Writable]](val))
-            self.bind_text(index, s.as_bytes())
+            var grab = _ZeroCopyStringGrabber()
+            rebind[downcast[T, Writable]](val).write_to(grab)
+            self.unsafe_bind_text_static(
+                index, StringSpan(unsafe_from_utf8=grab.bytes)
+            )
+        elif bname == "StringSpan":
+            comptime assert conforms_to(T, Writable)
+            var grab = _ZeroCopyStringGrabber()
+            rebind[downcast[T, Writable]](val).write_to(grab)
+            self.bind_text(index, grab.bytes)
         elif T == List[Byte]:
             self.bind_blob(index, Span(rebind[List[Byte]](val)))
+        elif bname == "Span":
+            comptime assert r.field_count() > 0
+            comptime FT0 = r.field_types()[0]
+            comptime assert Bool(
+                reflect[FT0].name().find("SIMD[DType.uint8, 1]")
+            ), String(
+                t"moqlite: only Span[Byte] is supported for BLOB binding, got"
+                t" '{r.name()}'"
+            )
+            var sp = Pointer(to=val).unsafe_bitcast[
+                Span[Byte, ImmUntrackedOrigin]
+            ]()[]
+            self.bind_blob(index, sp)
         elif T == Null or T == NoneType:
             self.bind_null(index)
         elif bname == "Optional":
