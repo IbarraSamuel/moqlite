@@ -1,5 +1,6 @@
 """Core `moqlite` tests: `Database`, `OpenOptions`, `Statement`, types, reuse, blobs, and named bindings."""
 
+from std.os import remove
 from std.testing import (
     TestSuite,
     assert_equal,
@@ -14,8 +15,15 @@ from moqlite import (
     JournalMode,
     Null,
     OpenOptions,
+    SQLITE_CANTOPEN,
     SQLITE_CONSTRAINT,
+    SQLITE_CONSTRAINT_FOREIGNKEY,
+    SQLITE_CONSTRAINT_NOTNULL,
+    SQLITE_CONSTRAINT_UNIQUE,
+    SQLITE_READONLY,
+    SqliteError,
     Synchronous,
+    ThreadMode,
 )
 
 
@@ -133,6 +141,184 @@ def test_foreign_key_cascade() raises:
     assert_equal(
         db.query_scalar[Int64]("SELECT COUNT(*) FROM children"), Int64(0)
     )
+
+
+def _insert_dup_in_tx(ref db: Database) raises SqliteError:
+    var tx = db.transaction()
+    _ = tx.execute("INSERT INTO uq (email) VALUES (?)", "a@example.com")
+    tx^.commit()
+
+
+def test_structured_sqlite_error_and_extended_codes() raises:
+    var db = Database.open_in_memory()
+    db.exec(
+        "CREATE TABLE parents (id INTEGER PRIMARY KEY);"
+        "CREATE TABLE uq ("
+        " id INTEGER PRIMARY KEY,"
+        " email TEXT UNIQUE NOT NULL,"
+        " pid INTEGER REFERENCES parents(id)"
+        ");"
+    )
+    _ = db.execute("INSERT INTO uq (email) VALUES (?)", "a@example.com")
+
+    # UNIQUE violation inside RAII transaction: SqliteError survives auto-ROLLBACK!
+    var caught_unique = False
+    try:
+        _insert_dup_in_tx(db)
+    except err:
+        caught_unique = True
+        assert_true(err.is_constraint())
+        assert_true(err.is_unique_violation())
+        assert_equal(err.code, Int32(SQLITE_CONSTRAINT))
+        assert_equal(err.extended_code, Int32(SQLITE_CONSTRAINT_UNIQUE))
+    assert_true(caught_unique)
+    assert_false(db.in_transaction())
+
+    # NOT NULL violation
+    var caught_nn = False
+    try:
+        _ = db.execute("INSERT INTO uq (email) VALUES (?)", Null())
+    except err:
+        caught_nn = True
+        assert_true(err.is_not_null_violation())
+        assert_equal(err.extended_code, Int32(SQLITE_CONSTRAINT_NOTNULL))
+    assert_true(caught_nn)
+
+    # FOREIGN KEY violation
+    var caught_fk = False
+    try:
+        _ = db.execute(
+            "INSERT INTO uq (email, pid) VALUES (?, ?)",
+            "b@example.com",
+            Int64(999),
+        )
+    except err:
+        caught_fk = True
+        assert_true(err.is_foreign_key_violation())
+        assert_equal(err.extended_code, Int32(SQLITE_CONSTRAINT_FOREIGNKEY))
+    assert_true(caught_fk)
+
+
+def test_prepare_rejects_empty_comment_and_multi_statement() raises:
+    var db = Database.open_in_memory()
+    with assert_raises():
+        _ = db.prepare("")
+    with assert_raises():
+        _ = db.prepare("   \n\t  ")
+    with assert_raises():
+        _ = db.prepare("-- only a comment")
+    with assert_raises():
+        _ = db.prepare("SELECT 1; SELECT 2;")
+
+    # Trailing whitespace and SQL comments after a single statement are valid.
+    var val = db.query_scalar[Int64]("SELECT 42; -- trailing\n /* ok */")
+    assert_equal(val, Int64(42))
+
+
+def test_empty_string_empty_blob_and_span_binding() raises:
+    var db = Database.open_in_memory()
+    db.exec("CREATE TABLE raw (t TEXT, b BLOB);")
+
+    var empty_blob = List[Byte]()
+    var span_src: List[Byte] = [Byte(0x01), Byte(0x00), Byte(0xFF)]
+    var slice_str = String("hello-span")
+    var span_view = StringSpan(slice_str)
+    var static_val: StaticString = "static-val"
+
+    _ = db.execute("INSERT INTO raw (t, b) VALUES (?, ?)", "", empty_blob)
+    _ = db.execute(
+        "INSERT INTO raw (t, b) VALUES (?, ?)", span_view, Span(span_src)
+    )
+    _ = db.execute("INSERT INTO raw (t, b) VALUES (?, ?)", static_val, Null())
+    _ = slice_str^
+    _ = span_src^
+
+    var st = db.prepare("SELECT t, b FROM raw ORDER BY rowid")
+    assert_true(st.step())
+    assert_true(st.column_type(0) == ColumnType.text)
+    assert_equal(st.column_str(0), "")
+    assert_true(st.column_type(1) == ColumnType.blob)
+    assert_equal(len(st.column_blob_bytes(1)), 0)
+
+    assert_true(st.step())
+    assert_equal(st.column_str(0), "hello-span")
+    var b = st.column_blob_bytes(1)
+    assert_equal(len(b), 3)
+    assert_equal(b[0], Byte(0x01))
+    assert_equal(b[1], Byte(0x00))
+    assert_equal(b[2], Byte(0xFF))
+
+    assert_true(st.step())
+    assert_equal(st.column_str(0), "static-val")
+    assert_true(st.column_is_null(1))
+    assert_false(st.step())
+
+
+def test_uri_readonly_thread_mode_and_explicit_close() raises:
+    var db_path = String("/tmp/moqlite_phase1_uri_test.db")
+    try:
+        remove(db_path)
+    except:
+        pass
+
+    # Create file DB, write a row, and close explicitly.
+    var db = Database.open(
+        db_path, OpenOptions(thread_mode=ThreadMode.no_mutex)
+    )
+    db.exec("CREATE TABLE t (x INTEGER);")
+    _ = db.execute("INSERT INTO t (x) VALUES (?)", Int64(7))
+    db^.close()
+
+    # Open via sqlite:// URI with ?mode=ro (query param must be honored!).
+    var ro_db = Database.open(String(t"sqlite://{db_path}?mode=ro"))
+    assert_equal(ro_db.query_scalar[Int64]("SELECT x FROM t"), Int64(7))
+    var caught_ro = False
+    try:
+        _ = ro_db.execute("INSERT INTO t (x) VALUES (?)", Int64(8))
+    except err:
+        caught_ro = True
+        assert_true(err.is_readonly())
+        assert_equal(err.code, Int32(SQLITE_READONLY))
+    assert_true(caught_ro)
+    ro_db^.close()
+
+    # Open via native file: URI with ?mode=ro.
+    var ro_file = Database.open(String(t"file:{db_path}?mode=ro"))
+    assert_equal(ro_file.query_scalar[Int64]("SELECT x FROM t"), Int64(7))
+    ro_file^.close()
+
+    # Non-existent file with create=False raises SQLITE_CANTOPEN with message.
+    var caught_open = False
+    try:
+        var _bad = Database.open(
+            "/tmp/moqlite_does_not_exist_99999.db",
+            OpenOptions(create=False),
+        )
+    except err:
+        caught_open = True
+        assert_equal(err.code, Int32(SQLITE_CANTOPEN))
+        assert_true(err.message.byte_length() > 0)
+    assert_true(caught_open)
+
+    # Cleanup temp files
+    for suffix in ["", "-wal", "-shm"]:
+        try:
+            remove(String(t"{db_path}{suffix}"))
+        except:
+            pass
+
+
+def test_run_drains_returning_rows() raises:
+    var db = Database.open_in_memory()
+    db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);")
+    var st = db.prepare("INSERT INTO t (v) VALUES (?) RETURNING id")
+    st.bind_all("a")
+    st.run()
+    # Statement reached SQLITE_DONE cleanly and can be reset & reused.
+    st.reset()
+    st.bind_all("b")
+    st.run()
+    assert_equal(db.query_scalar[Int64]("SELECT COUNT(*) FROM t"), Int64(2))
 
 
 def main() raises:
