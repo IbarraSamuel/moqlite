@@ -85,7 +85,9 @@ struct _SqliteApi(Movable):
     var _lib: OwnedDLHandle
 
     var open_v2: _CSym[c_int]
+    var close: _CSym[c_int]
     var close_v2: _CSym[c_int]
+    var db_readonly: _CSym[c_int]
     var errmsg: _CSym[ImmPointer[UInt8, ImmUntrackedOrigin]]
     var errcode: _CSym[c_int]
     var extended_errcode: _CSym[c_int]
@@ -122,7 +124,9 @@ struct _SqliteApi(Movable):
     ) raises SqliteError:
         var lib = _open_sqlite_lib(custom_path)
         self.open_v2 = _resolve[c_int](lib, "sqlite3_open_v2")
+        self.close = _resolve[c_int](lib, "sqlite3_close")
         self.close_v2 = _resolve[c_int](lib, "sqlite3_close_v2")
+        self.db_readonly = _resolve[c_int](lib, "sqlite3_db_readonly")
         self.errmsg = _resolve[ImmPointer[UInt8, ImmUntrackedOrigin]](
             lib, "sqlite3_errmsg"
         )

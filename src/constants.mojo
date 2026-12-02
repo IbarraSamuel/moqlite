@@ -203,6 +203,15 @@ __enum TransactionMode(Equatable, ImplicitlyCopyable, Writable):
             case .exclusive:
                 return "BEGIN EXCLUSIVE;"
 
+    def _begin_cstr(self) -> StaticString:
+        match self:
+            case .deferred:
+                return "BEGIN DEFERRED;\0"
+            case .immediate:
+                return "BEGIN IMMEDIATE;\0"
+            case .exclusive:
+                return "BEGIN EXCLUSIVE;\0"
+
     def write_to(self, mut w: Some[Writer]):
         match self:
             case .deferred:
@@ -213,11 +222,30 @@ __enum TransactionMode(Equatable, ImplicitlyCopyable, Writable):
                 w.write("EXCLUSIVE")
 
 
+__enum ThreadMode(Equatable, ImplicitlyCopyable, Writable):
+    """SQLite connection threading/mutex open flag."""
+
+    case default
+    case no_mutex
+    case full_mutex
+
+    def write_to(self, mut w: Some[Writer]):
+        match self:
+            case .default:
+                w.write("DEFAULT")
+            case .no_mutex:
+                w.write("NOMUTEX")
+            case .full_mutex:
+                w.write("FULLMUTEX")
+
+
 struct OpenOptions(Copyable, Movable):
     """Configuration for opening a SQLite `Database` connection."""
 
     var read_only: Bool
     var create: Bool
+    var uri: Bool
+    var thread_mode: ThreadMode
     var foreign_keys: Bool
     var busy_timeout_ms: Int
     var journal_mode: Optional[JournalMode]
@@ -229,6 +257,8 @@ struct OpenOptions(Copyable, Movable):
         *,
         read_only: Bool = False,
         create: Bool = True,
+        uri: Bool = False,
+        thread_mode: ThreadMode = ThreadMode.default,
         foreign_keys: Bool = True,
         busy_timeout_ms: Int = 5000,
         journal_mode: Optional[JournalMode] = JournalMode.wal,
@@ -237,6 +267,8 @@ struct OpenOptions(Copyable, Movable):
     ):
         self.read_only = read_only
         self.create = create
+        self.uri = uri
+        self.thread_mode = thread_mode
         self.foreign_keys = foreign_keys
         self.busy_timeout_ms = busy_timeout_ms
         self.journal_mode = journal_mode
@@ -267,10 +299,21 @@ struct OpenOptions(Copyable, Movable):
             synchronous=None,
         )
 
-    def flags(self) -> c_int:
+    def flags(self, *, force_uri: Bool = False) -> c_int:
+        var f: c_int
         if self.read_only:
-            return SQLITE_OPEN_READONLY
-        var f = SQLITE_OPEN_READWRITE
-        if self.create:
-            f |= SQLITE_OPEN_CREATE
+            f = SQLITE_OPEN_READONLY
+        else:
+            f = SQLITE_OPEN_READWRITE
+            if self.create:
+                f |= SQLITE_OPEN_CREATE
+        if self.uri or force_uri:
+            f |= SQLITE_OPEN_URI
+        match self.thread_mode:
+            case .no_mutex:
+                f |= SQLITE_OPEN_NOMUTEX
+            case .full_mutex:
+                f |= SQLITE_OPEN_FULLMUTEX
+            case .default:
+                pass
         return f

@@ -14,23 +14,30 @@ from .ffi import _SqliteApi, _db_error
 from .statement import Statement
 
 
-def _normalize_sqlite_path(database_url: StringSpan) -> String:
-    """Strip `sqlite://` or `sqlite:` URL prefixes; map `sqlite::memory:` -> `:memory:`.
+def _normalize_sqlite_path(database_url: StringSpan) -> Tuple[String, Bool]:
+    """Normalize `database_url` and report whether `SQLITE_OPEN_URI` is required.
+
+    - `:memory:` / `sqlite::memory:` -> (`":memory:"`, `False`)
+    - `file:...` -> preserved as a native SQLite URI (`True`)
+    - `sqlite://path?query` / `sqlite:path?query` -> `file:path?query` (`True`)
+    - `sqlite://path` / `sqlite:path` -> `path` (`False`)
     """
     var s = database_url.strip()
     if s == "sqlite::memory:" or s == ":memory:":
-        return String(":memory:")
+        return (String(":memory:"), False)
+    if s.startswith("file:"):
+        return (String(s), True)
     if s.startswith("sqlite://"):
         var stripped = s.removeprefix("sqlite://")
-        if case .Some(q) = stripped.find("?"):
-            stripped = stripped[byte=:q]
-        return String(stripped)
+        if Bool(stripped.find("?")):
+            return (String(t"file:{stripped}"), True)
+        return (String(stripped), False)
     if s.startswith("sqlite:"):
         var stripped = s.removeprefix("sqlite:")
-        if case .Some(q) = stripped.find("?"):
-            stripped = stripped[byte=:q]
-        return String(stripped)
-    return String(s)
+        if Bool(stripped.find("?")):
+            return (String(t"file:{stripped}"), True)
+        return (String(stripped), False)
+    return (String(s), False)
 
 
 struct Transaction[origin: ImmOrigin](Movable):
@@ -54,41 +61,50 @@ struct Transaction[origin: ImmOrigin](Movable):
         self._api = api
         self._db = db
         self._active = False
-        var sql_c = String(mode.begin_sql())
-        var rc = api[].exec(
-            db, sql_c.as_c_string_span().ptr(), Int(0), Int(0), Int(0)
-        )
+        var sql_c = mode._begin_cstr()
+        var rc = api[].exec(db, sql_c.unsafe_ptr(), Int(0), Int(0), Int(0))
         if rc != SQLITE_OK:
             raise _db_error(api[], db, rc, "begin")
         self._active = True
 
     def __deinit__(deinit self):
         if self._active:
-            var sql_c = String("ROLLBACK;")
+            var sql_c: StaticString = "ROLLBACK;\0"
             _ = self._api[].exec(
-                self._db, sql_c.as_c_string_span().ptr(), Int(0), Int(0), Int(0)
+                self._db, sql_c.unsafe_ptr(), Int(0), Int(0), Int(0)
             )
 
     def commit(deinit self) raises SqliteError:
         """Commit the transaction (`deinit self` skips `__deinit__` rollback).
+
+        If `COMMIT;` fails while the transaction remains open (for example, on
+        `SQLITE_BUSY` or a deferred foreign-key violation), this method rolls
+        back the open transaction before raising the original `SqliteError` so
+        the connection is never left stuck in an uncommitted transaction.
         """
         if not self._active:
             return
-        var sql_c = String("COMMIT;")
+        var sql_c: StaticString = "COMMIT;\0"
         var rc = self._api[].exec(
-            self._db, sql_c.as_c_string_span().ptr(), Int(0), Int(0), Int(0)
+            self._db, sql_c.unsafe_ptr(), Int(0), Int(0), Int(0)
         )
         if rc != SQLITE_OK:
-            raise _db_error(self._api[], self._db, rc, "commit")
+            var err = _db_error(self._api[], self._db, rc, "commit")
+            if self._api[].get_autocommit(self._db) == 0:
+                var rb_c: StaticString = "ROLLBACK;\0"
+                _ = self._api[].exec(
+                    self._db, rb_c.unsafe_ptr(), Int(0), Int(0), Int(0)
+                )
+            raise err^
 
     def rollback(deinit self) raises SqliteError:
         """Explicitly roll back the transaction (`deinit self` skips `__deinit__`).
         """
         if not self._active:
             return
-        var sql_c = String("ROLLBACK;")
+        var sql_c: StaticString = "ROLLBACK;\0"
         var rc = self._api[].exec(
-            self._db, sql_c.as_c_string_span().ptr(), Int(0), Int(0), Int(0)
+            self._db, sql_c.unsafe_ptr(), Int(0), Int(0), Int(0)
         )
         if rc != SQLITE_OK:
             raise _db_error(self._api[], self._db, rc, "rollback")
@@ -180,18 +196,37 @@ struct Database(Movable):
             _ = self._api.close_v2(self._db)
         _ = Bool(self._api._lib)
 
+    def close(deinit self) raises SqliteError:
+        """Explicitly close the database connection and surface close errors.
+
+        Unlike `__deinit__`, this uses `sqlite3_close()` first so unfinalized
+        statements or busy locks are reported as a `SqliteError` (falling back
+        to `sqlite3_close_v2()` before raising so the handle is never leaked).
+        """
+        if self._db != 0:
+            var rc = self._api.close(self._db)
+            if rc != SQLITE_OK:
+                var err = _db_error(self._api, self._db, rc, "close")
+                _ = self._api.close_v2(self._db)
+                _ = Bool(self._api._lib)
+                raise err^
+        _ = Bool(self._api._lib)
+
     @staticmethod
     def open(
         database_url: StringSpan, options: OpenOptions = OpenOptions()
     ) raises SqliteError -> Database:
-        """Open a SQLite database (file path, `sqlite://...`, or `:memory:`)."""
+        """Open a SQLite database (file path, `file:...` URI, `sqlite://...`, or `:memory:`).
+        """
         var api = _SqliteApi(options.library_path)
-        var path = _normalize_sqlite_path(database_url)
+        var norm = _normalize_sqlite_path(database_url)
+        var path = norm[0].copy()
+        var needs_uri = norm[1]
         var db_handle: Int = 0
         var rc = api.open_v2(
             path.as_c_string_span().ptr(),
             Pointer(to=db_handle),
-            options.flags(),
+            options.flags(force_uri=needs_uri),
             Int(0),
         )
         if rc != SQLITE_OK or db_handle == 0:
@@ -203,8 +238,17 @@ struct Database(Movable):
 
         var db = Database(api^, db_handle)
         if options.busy_timeout_ms > 0:
-            _ = db._api.busy_timeout(db._db, c_int(options.busy_timeout_ms))
-        if not options.read_only:
+            var brc = db._api.busy_timeout(
+                db._db, c_int(options.busy_timeout_ms)
+            )
+            if brc != SQLITE_OK:
+                raise _db_error(db._api, db._db, brc, "busy_timeout")
+        var main_c: StaticString = "main\0"
+        var is_readonly = (
+            options.read_only
+            or db._api.db_readonly(db._db, main_c.unsafe_ptr()) == 1
+        )
+        if not is_readonly:
             if case .Some(jm) = options.journal_mode:
                 db.exec(jm.pragma_sql())
             if case .Some(sync) = options.synchronous:

@@ -36,6 +36,7 @@ from .constants import (
     SQLITE_READONLY_RECOVERY,
     SQLITE_ROW,
     Synchronous,
+    ThreadMode,
     TransactionMode,
 )
 from .database import Database, Transaction
