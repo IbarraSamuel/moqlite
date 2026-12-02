@@ -108,7 +108,7 @@ struct _SqliteApi(Movable):
     var column_int64: _CSym[Int64]
     var column_double: _CSym[Float64]
     var column_bytes: _CSym[c_int]
-    var column_text: _CSym[ImmPointer[UInt8, ImmUntrackedOrigin]]
+    var column_text: _CSym[Optional[ImmPointer[UInt8, ImmUntrackedOrigin]]]
     var column_blob: _CSym[Optional[ImmPointer[Byte, ImmUntrackedOrigin]]]
     var column_name: _CSym[Optional[ImmPointer[c_char, ImmUntrackedOrigin]]]
     var last_insert_rowid: _CSym[Int64]
@@ -151,9 +151,9 @@ struct _SqliteApi(Movable):
         self.column_int64 = _resolve[Int64](lib, "sqlite3_column_int64")
         self.column_double = _resolve[Float64](lib, "sqlite3_column_double")
         self.column_bytes = _resolve[c_int](lib, "sqlite3_column_bytes")
-        self.column_text = _resolve[ImmPointer[UInt8, ImmUntrackedOrigin]](
-            lib, "sqlite3_column_text"
-        )
+        self.column_text = _resolve[
+            Optional[ImmPointer[UInt8, ImmUntrackedOrigin]]
+        ](lib, "sqlite3_column_text")
         self.column_blob = _resolve[
             Optional[ImmPointer[Byte, ImmUntrackedOrigin]]
         ](lib, "sqlite3_column_blob")

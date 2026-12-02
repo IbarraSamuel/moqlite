@@ -42,7 +42,7 @@ struct RowIter[stmt_origin: MutOrigin, api_origin: ImmOrigin](
 ):
     """Streaming iterator yielding `Row` views from a `Statement`."""
 
-    comptime Element = Row[Self.api_origin]
+    comptime Element = Row[ImmOrigin(Self.stmt_origin)]
     comptime IteratorType[
         iterable_mut: Bool, //, iterable_origin: Origin[mut=iterable_mut]
     ]: Iterator = Self
@@ -67,7 +67,10 @@ struct RowIter[stmt_origin: MutOrigin, api_origin: ImmOrigin](
                 raise StopIteration()
         except:
             raise StopIteration()
-        return self._stmt[].row()
+        return Row[ImmOrigin(Self.stmt_origin)](
+            self._stmt[]._api.unsafe_origin_cast[ImmOrigin(Self.stmt_origin)](),
+            self._stmt[]._stmt,
+        )
 
 
 struct Statement[origin: ImmOrigin](Movable):
@@ -363,9 +366,11 @@ struct Statement[origin: ImmOrigin](Movable):
         _ = self.step()
 
     @inline(.always)
-    def row(self) -> Row[Self.origin]:
-        """Return a zero-cost `Row` view over the current stepped row."""
-        return Row[Self.origin](self._api, self._stmt)
+    def row(self) -> Row[origin_of(self)]:
+        """Return a zero-cost `Row` view tied to this statement's lifetime."""
+        return Row[origin_of(self)](
+            self._api.unsafe_origin_cast[origin_of(self)](), self._stmt
+        )
 
     @inline(.always)
     def rows(mut self) -> RowIter[origin_of(self), Self.origin]:
@@ -409,16 +414,18 @@ struct Statement[origin: ImmOrigin](Movable):
         return self.column_int64(col) != 0
 
     @inline(.always)
-    def column_bytes(self, col: Int) -> Span[Byte, Self.origin]:
+    def column_bytes(self, col: Int) -> Span[Byte, origin_of(self)]:
         """Borrow column UTF-8 bytes zero-copy until next `step()`/`reset()`/`__deinit__`.
         """
-        return _col_bytes[Self.origin](self._api[], self._stmt, col)
+        return _col_bytes[origin_of(self)](self._api[], self._stmt, col)
 
     @inline(.always)
-    def column_str(self, col: Int) -> StringSpan[Self.origin]:
+    def column_str(self, col: Int) -> StringSpan[origin_of(self)]:
         """Borrow column text zero-copy as `StringSpan` until next `step()`/`reset()`.
         """
-        return StringSpan[Self.origin](unsafe_from_utf8=self.column_bytes(col))
+        return StringSpan[origin_of(self)](
+            unsafe_from_utf8=self.column_bytes(col)
+        )
 
     @inline(.always)
     def column_text(self, col: Int) -> String:
@@ -434,9 +441,9 @@ struct Statement[origin: ImmOrigin](Movable):
         return self.column_text(col)
 
     @inline(.always)
-    def column_blob_bytes(self, col: Int) -> Span[Byte, Self.origin]:
+    def column_blob_bytes(self, col: Int) -> Span[Byte, origin_of(self)]:
         """Borrow BLOB column bytes zero-copy until next `step()`/`reset()`."""
-        return _col_blob_bytes[Self.origin](self._api[], self._stmt, col)
+        return _col_blob_bytes[origin_of(self)](self._api[], self._stmt, col)
 
     def column_blob(self, col: Int) -> List[Byte]:
         var b = self.column_blob_bytes(col)

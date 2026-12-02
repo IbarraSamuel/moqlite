@@ -63,7 +63,11 @@ def _col_bytes[
             unsafe_ptr=ImmPointer[Byte, origin].unsafe_dangling(),
             length=0,
         )
-    var ptr = api.column_text(stmt, c_int(col))
+    guard case .Some(ptr) = api.column_text(stmt, c_int(col)) else:
+        return Span[Byte, origin](
+            unsafe_ptr=ImmPointer[Byte, origin].unsafe_dangling(),
+            length=0,
+        )
     var n = Int(api.column_bytes(stmt, c_int(col)))
     if n <= 0:
         return Span[Byte, origin](
