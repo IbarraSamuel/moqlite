@@ -5,7 +5,7 @@ from std.builtin.rebind import downcast
 from std.builtin.tuple import __TupleLike
 from std.builtin.variadics import TypeList
 from std.collections import Array, List, Span
-from std.ffi import c_int
+from std.ffi import CStringSpan, c_int
 from std.memory import ImmPointer, Pointer, unsafe_memcpy
 
 from .constants import (
@@ -107,6 +107,39 @@ struct RowIter[stmt_origin: MutOrigin, api_origin: ImmOrigin](
     def check(self) raises SqliteError:
         """Raise the `SqliteError` captured during iteration, if any."""
         self._stmt[].check_error()
+
+
+struct MappedRowReader[
+    T: Movable & Deinitable,
+    stmt_origin: MutOrigin,
+    api_origin: ImmOrigin,
+](Movable):
+    """Streaming by-name struct reader that resolves SQL column indices once."""
+
+    var _stmt: Pointer[Statement[Self.api_origin], Self.stmt_origin]
+    var _col_map: Optional[Array[Int, reflect[Self.T].field_count()]]
+
+    def __init__(
+        out self,
+        stmt: Pointer[Statement[Self.api_origin], Self.stmt_origin],
+    ):
+        self._stmt = stmt
+        self._col_map = None
+
+    def try_next(mut self) raises SqliteError -> Optional[Self.T]:
+        """Advance statement and decode the next row by column name, or `None` when done.
+        """
+        if not self._stmt[].step():
+            return None
+        if not Bool(self._col_map):
+            self._col_map = _resolve_struct_column_map[Self.T](
+                self._stmt[]._api[], self._stmt[]._stmt
+            )
+        return _decode_struct_mapped[Self.T](
+            self._stmt[]._api[],
+            self._stmt[]._stmt,
+            self._col_map.unsafe_value(),
+        )
 
 
 struct Statement[origin: ImmOrigin](Movable):
@@ -540,6 +573,29 @@ struct Statement[origin: ImmOrigin](Movable):
         )
 
     @inline(.always)
+    def try_next_as[
+        T: Movable & Deinitable
+    ](mut self) raises SqliteError -> Optional[T]:
+        """Advance statement and decode the next row positionally as `T`, or `None` when done.
+        """
+        if not self.step():
+            return None
+        comptime if _is_sql_scalar[T]:
+            return _decode_column[T](self._api[], self._stmt, 0)
+        else:
+            return _decode_struct_positional[T](self._api[], self._stmt)
+
+    @inline(.always)
+    def rows_by_name[
+        T: Movable & Deinitable
+    ](mut self) -> MappedRowReader[T, origin_of(self), Self.origin]:
+        """Return a streaming by-name struct reader resolving column names once.
+        """
+        return MappedRowReader[T, origin_of(self), Self.origin](
+            Pointer(to=self)
+        )
+
+    @inline(.always)
     def rows(mut self) -> RowIter[origin_of(self), Self.origin]:
         """Iterate over all remaining result rows as lightweight `Row` views.
 
@@ -565,6 +621,25 @@ struct Statement[origin: ImmOrigin](Movable):
     @inline(.always)
     def column_count(self) -> Int:
         return Int(self._api[].column_count(self._stmt))
+
+    @inline(.always)
+    def column_name(self, col: Int) -> StringSpan[origin_of(self)]:
+        """Borrow the SQL name of result column `col` zero-copy."""
+        if case .Some(p) = self._api[].column_name(self._stmt, c_int(col)):
+            return StringSpan[origin_of(self)](
+                unsafe_from_utf8=CStringSpan[origin_of(self)](
+                    unsafe_from_ptr=p.unsafe_origin_cast[origin_of(self)]()
+                )
+            )
+        return StringSpan[origin_of(self)]()
+
+    def column_names(self) -> List[String]:
+        """Return owned names of all result columns in order."""
+        var n = self.column_count()
+        var names = List[String](capacity=n)
+        for c in range(n):
+            names.append(String(self.column_name(c)))
+        return names^
 
     @inline(.always)
     def column_type(self, col: Int) -> ColumnType:
@@ -683,6 +758,16 @@ struct Statement[origin: ImmOrigin](Movable):
         else:
             return _decode_struct_positional[T](self._api[], self._stmt)
 
+    def query_opt_by_name[
+        T: Movable & Deinitable
+    ](mut self) raises SqliteError -> Optional[T]:
+        """Fetch the first row decoded by SQL column name as `T`, or `None` if no rows.
+        """
+        if not self.step():
+            return None
+        var col_map = _resolve_struct_column_map[T](self._api[], self._stmt)
+        return _decode_struct_mapped[T](self._api[], self._stmt, col_map)
+
     def query_one[T: Movable & Deinitable](mut self) raises SqliteError -> T:
         """Fetch exactly one row decoded as `T`, raising if 0 or >1 rows are returned.
         """
@@ -695,3 +780,23 @@ struct Statement[origin: ImmOrigin](Movable):
                 "query_one", String("Query returned more than one row.")
             )
         return val^
+
+    def query_one_by_name[
+        T: Movable & Deinitable
+    ](mut self) raises SqliteError -> T:
+        """Fetch exactly one row decoded by SQL column name as `T`, raising if 0 or >1 rows.
+        """
+        guard case .Some(var val) = self.query_opt_by_name[T]() else:
+            raise SqliteError.library(
+                "query_one_by_name", String("Query returned no rows.")
+            )
+        if self.step():
+            raise SqliteError.library(
+                "query_one_by_name",
+                String("Query returned more than one row."),
+            )
+        return val^
+
+    def query_scalar[T: Movable & Deinitable](mut self) raises SqliteError -> T:
+        """Alias for `query_one[T]` for single-column scalar queries."""
+        return self.query_one[T]()

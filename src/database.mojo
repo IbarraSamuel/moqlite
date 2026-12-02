@@ -192,6 +192,20 @@ struct Transaction[origin: ImmOrigin](Movable):
         if rc != SQLITE_OK:
             raise _db_error(self._api[], self._db, rc, "rollback")
 
+    def exec(self, sql: StringSpan) raises SqliteError:
+        """Execute one or more semicolon-separated SQL statements within this transaction.
+        """
+        var sql_c = String(sql)
+        var rc = self._api[].exec(
+            self._db,
+            sql_c.as_c_string_span().ptr(),
+            Int(0),
+            Int(0),
+            Int(0),
+        )
+        if rc != SQLITE_OK:
+            raise _db_error(self._api[], self._db, rc, "exec")
+
     @inline(.always)
     def prepare(
         self, sql: Span[Byte, _]
@@ -222,6 +236,13 @@ struct Transaction[origin: ImmOrigin](Movable):
         st.bind_all(*args)
         return st.query_all[T]()
 
+    def query_all_by_name[
+        T: Copyable & Deinitable, *Ts: AnyType
+    ](self, sql: StringSpan, *args: *Ts) raises SqliteError -> List[T]:
+        var st = self.prepare(sql)
+        st.bind_all(*args)
+        return st.query_all_by_name[T]()
+
     def query_opt[
         T: Movable & Deinitable, *Ts: AnyType
     ](self, sql: StringSpan, *args: *Ts) raises SqliteError -> Optional[T]:
@@ -229,12 +250,26 @@ struct Transaction[origin: ImmOrigin](Movable):
         st.bind_all(*args)
         return st.query_opt[T]()
 
+    def query_opt_by_name[
+        T: Movable & Deinitable, *Ts: AnyType
+    ](self, sql: StringSpan, *args: *Ts) raises SqliteError -> Optional[T]:
+        var st = self.prepare(sql)
+        st.bind_all(*args)
+        return st.query_opt_by_name[T]()
+
     def query_one[
         T: Movable & Deinitable, *Ts: AnyType
     ](self, sql: StringSpan, *args: *Ts) raises SqliteError -> T:
         var st = self.prepare(sql)
         st.bind_all(*args)
         return st.query_one[T]()
+
+    def query_one_by_name[
+        T: Movable & Deinitable, *Ts: AnyType
+    ](self, sql: StringSpan, *args: *Ts) raises SqliteError -> T:
+        var st = self.prepare(sql)
+        st.bind_all(*args)
+        return st.query_one_by_name[T]()
 
     def query_scalar[
         T: Movable & Deinitable, *Ts: AnyType
@@ -248,6 +283,22 @@ struct Transaction[origin: ImmOrigin](Movable):
     @inline(.always)
     def changes(self) -> Int64:
         return Int64(self._api[].changes(self._db))
+
+    @inline(.always)
+    def total_changes(self) -> Int64:
+        return Int64(self._api[].total_changes(self._db))
+
+    @inline(.always)
+    def errmsg(self) -> String:
+        return String(unsafe_from_utf8_ptr=self._api[].errmsg(self._db))
+
+    @inline(.always)
+    def errcode(self) -> Int32:
+        return Int32(self._api[].errcode(self._db))
+
+    @inline(.always)
+    def extended_errcode(self) -> Int32:
+        return Int32(self._api[].extended_errcode(self._db))
 
 
 struct Database(Movable):
@@ -438,6 +489,15 @@ struct Database(Movable):
         st.bind_all(*args)
         return st.query_opt[T]()
 
+    def query_opt_by_name[
+        T: Movable & Deinitable, *Ts: AnyType
+    ](ref self, sql: StringSpan, *args: *Ts) raises SqliteError -> Optional[T]:
+        """Prepare, bind `*args`, and decode the first row by SQL column name as `Optional[T]`.
+        """
+        var st = self.prepare(sql)
+        st.bind_all(*args)
+        return st.query_opt_by_name[T]()
+
     def query_one[
         T: Movable & Deinitable, *Ts: AnyType
     ](ref self, sql: StringSpan, *args: *Ts) raises SqliteError -> T:
@@ -445,6 +505,15 @@ struct Database(Movable):
         var st = self.prepare(sql)
         st.bind_all(*args)
         return st.query_one[T]()
+
+    def query_one_by_name[
+        T: Movable & Deinitable, *Ts: AnyType
+    ](ref self, sql: StringSpan, *args: *Ts) raises SqliteError -> T:
+        """Prepare, bind `*args`, and decode a required single row by SQL column name as `T`.
+        """
+        var st = self.prepare(sql)
+        st.bind_all(*args)
+        return st.query_one_by_name[T]()
 
     def query_scalar[
         T: Movable & Deinitable, *Ts: AnyType

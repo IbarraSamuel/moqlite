@@ -374,6 +374,15 @@ struct Row[origin: ImmOrigin](
         return StringSpan[Self.origin]()
 
     @inline(.always)
+    def column_index(self, name: StringSpan) -> Optional[Int]:
+        """Return the 0-based index of column `name`, or `None` if absent."""
+        var n = self.column_count()
+        for c in range(n):
+            if self.column_name(c) == name:
+                return c
+        return None
+
+    @inline(.always)
     def is_null(self, col: Int) -> Bool:
         return _col_is_null(self._api[], self._stmt, col)
 
@@ -388,12 +397,30 @@ struct Row[origin: ImmOrigin](
         return Int(self.get_int64(col))
 
     @inline(.always)
+    def get_optional_int64(self, col: Int) -> Optional[Int64]:
+        if self.is_null(col):
+            return None
+        return self.get_int64(col)
+
+    @inline(.always)
     def get_float64(self, col: Int) -> Float64:
         return self._api[].column_double(self._stmt, c_int(col))
 
     @inline(.always)
+    def get_optional_float64(self, col: Int) -> Optional[Float64]:
+        if self.is_null(col):
+            return None
+        return self.get_float64(col)
+
+    @inline(.always)
     def get_bool(self, col: Int) -> Bool:
         return self.get_int64(col) != 0
+
+    @inline(.always)
+    def get_optional_bool(self, col: Int) -> Optional[Bool]:
+        if self.is_null(col):
+            return None
+        return self.get_bool(col)
 
     @inline(.always)
     def get_bytes(self, col: Int) -> Span[Byte, Self.origin]:
@@ -406,9 +433,33 @@ struct Row[origin: ImmOrigin](
         return StringSpan[Self.origin](unsafe_from_utf8=self.get_bytes(col))
 
     @inline(.always)
+    def get_text(self, col: Int) -> String:
+        """Read TEXT column as an owned `String`."""
+        var b = self.get_bytes(col)
+        if len(b) == 0:
+            return String("")
+        return String(StringSpan(unsafe_from_utf8=b))
+
+    @inline(.always)
+    def get_optional_text(self, col: Int) -> Optional[String]:
+        if self.is_null(col):
+            return None
+        return self.get_text(col)
+
+    @inline(.always)
     def get_blob_bytes(self, col: Int) -> Span[Byte, Self.origin]:
         """Borrow BLOB column bytes zero-copy."""
         return _col_blob_bytes[Self.origin](self._api[], self._stmt, col)
+
+    def get_blob(self, col: Int) -> List[Byte]:
+        """Read BLOB column as an owned `List[Byte]`."""
+        var b = self.get_blob_bytes(col)
+        var n = len(b)
+        var out = List[Byte](capacity=n)
+        if n > 0:
+            out.resize(unsafe_uninit_length=n)
+            unsafe_memcpy(dest=out.unsafe_ptr(), src=b.unsafe_ptr(), count=n)
+        return out^
 
     # --- Ergonomic typed accessors & struct reflection ---
 
@@ -422,14 +473,12 @@ struct Row[origin: ImmOrigin](
         T: Movable & Deinitable
     ](self, name: StringSpan) raises SqliteError -> T:
         """Read column by SQL name as `T`."""
-        var n = self.column_count()
-        for c in range(n):
-            if self.column_name(c) == name:
-                return _decode_column[T](self._api[], self._stmt, c)
-        raise SqliteError.library(
-            "row.get",
-            String(t"Column '{name}' not found in result row."),
-        )
+        guard case .Some(c) = self.column_index(name) else:
+            raise SqliteError.library(
+                "row.get",
+                String(t"Column '{name}' not found in result row."),
+            )
+        return _decode_column[T](self._api[], self._stmt, c)
 
     @inline(.always)
     def as_struct[T: Movable & Deinitable](self) raises SqliteError -> T:

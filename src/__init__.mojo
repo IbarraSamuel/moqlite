@@ -43,4 +43,4 @@ from .constants import (
 from .database import Database, Transaction
 from .error import SqliteError
 from .row import Row
-from .statement import RowIter, Statement
+from .statement import MappedRowReader, RowIter, Statement
