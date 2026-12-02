@@ -10,6 +10,7 @@ from std.testing import (
 )
 
 from moqlite import (
+    CheckpointMode,
     ColumnType,
     Database,
     JournalMode,
@@ -319,6 +320,112 @@ def test_run_drains_returning_rows() raises:
     st.bind_all("b")
     st.run()
     assert_equal(db.query_scalar[Int64]("SELECT COUNT(*) FROM t"), Int64(2))
+
+
+def test_statement_inspection_and_row_helpers() raises:
+    var db = Database.open_in_memory()
+    assert_false(db.table_exists("metrics"))
+    db.exec(
+        "CREATE TABLE metrics ("
+        " id INTEGER PRIMARY KEY,"
+        " label TEXT,"
+        " score REAL,"
+        " active INTEGER,"
+        " data BLOB"
+        ");"
+    )
+    assert_true(db.table_exists("metrics"))
+
+    var ins = db.prepare(
+        "INSERT INTO metrics (label, score, active, data) VALUES (?, ?, ?, ?)"
+    )
+    assert_false(ins.is_readonly())
+    assert_false(ins.is_busy())
+    var blob_in: List[Byte] = [Byte(0xAB), Byte(0xCD)]
+    ins.bind_all("cpu", 98.5, True, blob_in)
+    var expanded = ins.expanded_sql()
+    assert_true(Bool(expanded))
+    if case .Some(ref sql_txt) = expanded:
+        assert_true(Bool(sql_txt.find("'cpu'")))
+    ins.run()
+    ins.reset()
+    ins.bind_all(Null(), Null(), Null(), Null())
+    ins.run()
+
+    var q = db.prepare(
+        "SELECT id, label, score, active, data FROM metrics ORDER BY id"
+    )
+    assert_true(q.is_readonly())
+    assert_false(q.is_busy())
+    assert_equal(q.column_name(1), "label")
+    var names = q.column_names()
+    assert_equal(len(names), 5)
+    assert_equal(names[0], "id")
+    assert_equal(names[4], "data")
+
+    assert_true(q.step())
+    assert_true(q.is_busy())
+    var r = q.row()
+    assert_equal(r.column_index("score").or_else(-1), 2)
+    assert_false(Bool(r.column_index("nonexistent")))
+    assert_equal(r.get_text(1), "cpu")
+    assert_equal(r.get_optional_text(1).or_else(String("")), "cpu")
+    assert_equal(r.get_optional_float64(2).or_else(0.0), 98.5)
+    assert_true(r.get_optional_bool(3).or_else(False))
+    var blob_out = r.get_blob(4)
+    assert_equal(len(blob_out), 2)
+    assert_equal(blob_out[0], Byte(0xAB))
+    assert_equal(blob_out[1], Byte(0xCD))
+
+    assert_true(q.step())
+    var r2 = q.row()
+    assert_false(Bool(r2.get_optional_text(1)))
+    assert_false(Bool(r2.get_optional_float64(2)))
+    assert_false(Bool(r2.get_optional_bool(3)))
+    q.reset()
+    assert_false(q.is_busy())
+
+
+def test_wal_checkpoint_and_online_backup() raises:
+    var db_path = String("/tmp/moqlite_phase2_ckpt.db")
+    for suffix in ["", "-wal", "-shm"]:
+        try:
+            remove(String(t"{db_path}{suffix}"))
+        except:
+            pass
+
+    # File-backed WAL DB + checkpoint
+    var disk_db = Database.open(db_path)
+    disk_db.exec("CREATE TABLE logs (id INTEGER PRIMARY KEY, msg TEXT);")
+    _ = disk_db.execute("INSERT INTO logs (msg) VALUES (?)", "one")
+    _ = disk_db.execute("INSERT INTO logs (msg) VALUES (?)", "two")
+    var ckpt = disk_db.wal_checkpoint(CheckpointMode.truncate)
+    assert_true(ckpt.log_frames >= Int32(0))
+    assert_true(ckpt.checkpointed_frames >= Int32(0))
+
+    # Backup disk DB -> in-memory DB
+    var mem_copy = Database.open_in_memory()
+    disk_db.backup_to(mem_copy)
+    assert_equal(
+        mem_copy.query_scalar[Int64]("SELECT COUNT(*) FROM logs"), Int64(2)
+    )
+
+    # Backup in-memory DB -> another in-memory DB
+    var mem_copy2 = Database.open_in_memory()
+    mem_copy.backup_to(mem_copy2)
+    assert_equal(
+        mem_copy2.query_scalar[String](
+            "SELECT msg FROM logs WHERE id = ?", Int64(2)
+        ),
+        "two",
+    )
+
+    disk_db^.close()
+    for suffix in ["", "-wal", "-shm"]:
+        try:
+            remove(String(t"{db_path}{suffix}"))
+        except:
+            pass
 
 
 def main() raises:
