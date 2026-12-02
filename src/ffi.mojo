@@ -29,6 +29,31 @@ struct _CSym[Ret: RegisterPassable](TrivialRegisterPassable):
         return fn_ptr(*args)
 
 
+@fieldwise_init
+struct _CVoidSym(TrivialRegisterPassable):
+    """A pre-resolved `void`-returning C function pointer invoked directly via C ABI.
+    """
+
+    var _ptr: ImmPointer[NoneType, ImmUntrackedOrigin]
+
+    @inline(.always)
+    def __call__[*T: AnyType](self, *args: *T):
+        var fn_ptr = Pointer(to=self._ptr).unsafe_bitcast[
+            def(*a: *T) thin abi("C") -> None
+        ]()[]
+        fn_ptr(*args)
+
+
+def _resolve_void(
+    lib: OwnedDLHandle, name: StaticString
+) raises SqliteError -> _CVoidSym:
+    guard case .Some(sym) = lib.get_symbol[NoneType](name) else:
+        raise SqliteError.library(
+            "dlsym", String(t"libsqlite3 symbol not found: '{name}'")
+        )
+    return _CVoidSym(sym.unsafe_origin_cast[ImmUntrackedOrigin]())
+
+
 def _resolve[
     Ret: RegisterPassable
 ](lib: OwnedDLHandle, name: StaticString) raises SqliteError -> _CSym[Ret]:
@@ -118,6 +143,15 @@ struct _SqliteApi(Movable):
     var total_changes: _CSym[c_int]
     var get_autocommit: _CSym[c_int]
     var libversion: _CSym[ImmPointer[UInt8, ImmUntrackedOrigin]]
+    var free: _CVoidSym
+    var expanded_sql: _CSym[Optional[ImmPointer[c_char, ImmUntrackedOrigin]]]
+    var stmt_readonly: _CSym[c_int]
+    var stmt_busy: _CSym[c_int]
+    var interrupt: _CVoidSym
+    var wal_checkpoint_v2: _CSym[c_int]
+    var backup_init: _CSym[Int]
+    var backup_step: _CSym[c_int]
+    var backup_finish: _CSym[c_int]
 
     def __init__(
         out self, custom_path: Optional[String] = None
@@ -173,4 +207,17 @@ struct _SqliteApi(Movable):
         self.libversion = _resolve[ImmPointer[UInt8, ImmUntrackedOrigin]](
             lib, "sqlite3_libversion"
         )
+        self.free = _resolve_void(lib, "sqlite3_free")
+        self.expanded_sql = _resolve[
+            Optional[ImmPointer[c_char, ImmUntrackedOrigin]]
+        ](lib, "sqlite3_expanded_sql")
+        self.stmt_readonly = _resolve[c_int](lib, "sqlite3_stmt_readonly")
+        self.stmt_busy = _resolve[c_int](lib, "sqlite3_stmt_busy")
+        self.interrupt = _resolve_void(lib, "sqlite3_interrupt")
+        self.wal_checkpoint_v2 = _resolve[c_int](
+            lib, "sqlite3_wal_checkpoint_v2"
+        )
+        self.backup_init = _resolve[Int](lib, "sqlite3_backup_init")
+        self.backup_step = _resolve[c_int](lib, "sqlite3_backup_step")
+        self.backup_finish = _resolve[c_int](lib, "sqlite3_backup_finish")
         self._lib = lib^

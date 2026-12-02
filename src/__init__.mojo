@@ -2,6 +2,8 @@
 
 from .attr import sql_attr
 from .constants import (
+    CheckpointMode,
+    CheckpointResult,
     ColumnType,
     JournalMode,
     Null,

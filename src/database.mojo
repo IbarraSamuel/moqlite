@@ -5,7 +5,10 @@ from std.ffi import c_int
 from std.memory import Pointer
 
 from .constants import (
+    CheckpointMode,
+    CheckpointResult,
     OpenOptions,
+    SQLITE_DONE,
     SQLITE_OK,
     SQLITE_TOOBIG,
     TransactionMode,
@@ -679,6 +682,77 @@ struct Database(Movable):
     @inline(.always)
     def in_transaction(self) -> Bool:
         return self._api.get_autocommit(self._db) == 0
+
+    @inline(.always)
+    def interrupt(self):
+        """Request cancellation of any currently running operation on this connection.
+        """
+        self._api.interrupt(self._db)
+
+    def table_exists(ref self, name: StringSpan) raises SqliteError -> Bool:
+        """Return `True` if a table named `name` exists in `sqlite_master`."""
+        return (
+            self.query_scalar[Int64](
+                (
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type ="
+                    " 'table' AND name = ?)"
+                ),
+                name,
+            )
+            != 0
+        )
+
+    def wal_checkpoint(
+        self,
+        mode: CheckpointMode = CheckpointMode.passive,
+        db_name: StringSpan = "main",
+    ) raises SqliteError -> CheckpointResult:
+        """Run `sqlite3_wal_checkpoint_v2` on `db_name` and return frame counts.
+        """
+        var db_c = String(db_name)
+        var log_frames: c_int = 0
+        var ckpt_frames: c_int = 0
+        var rc = self._api.wal_checkpoint_v2(
+            self._db,
+            db_c.as_c_string_span().ptr(),
+            mode.raw_code(),
+            Pointer(to=log_frames),
+            Pointer(to=ckpt_frames),
+        )
+        if rc != SQLITE_OK:
+            raise _db_error(self._api, self._db, rc, "wal_checkpoint")
+        return CheckpointResult(Int32(log_frames), Int32(ckpt_frames))
+
+    def backup_to(
+        self,
+        mut dest: Database,
+        *,
+        src_name: StringSpan = "main",
+        dest_name: StringSpan = "main",
+    ) raises SqliteError:
+        """Copy this database into `dest` using SQLite's online Backup API.
+
+        Useful for snapshotting `:memory:` databases to disk or backing up live
+        WAL databases safely without closing connections.
+        """
+        var src_c = String(src_name)
+        var dest_c = String(dest_name)
+        var backup = self._api.backup_init(
+            dest._db,
+            dest_c.as_c_string_span().ptr(),
+            self._db,
+            src_c.as_c_string_span().ptr(),
+        )
+        if backup == 0:
+            var rc = dest._api.errcode(dest._db)
+            raise _db_error(dest._api, dest._db, rc, "backup_init")
+
+        var step_rc = self._api.backup_step(backup, c_int(-1))
+        var finish_rc = self._api.backup_finish(backup)
+        if step_rc != SQLITE_DONE:
+            raise _db_error(dest._api, dest._db, step_rc, "backup_step")
+        if finish_rc != SQLITE_OK:
+            raise _db_error(dest._api, dest._db, finish_rc, "backup_finish")
 
     # --- Low-Level Execution & Prepared Statements ---
 

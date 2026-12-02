@@ -61,6 +61,13 @@ comptime SQLITE_OPEN_FULLMUTEX: c_int = 0x00010000
 comptime SQLITE_STATIC: Int = 0
 comptime SQLITE_TRANSIENT: Int = -1
 
+# --- WAL Checkpoint Modes ---
+
+comptime SQLITE_CHECKPOINT_PASSIVE: c_int = 0
+comptime SQLITE_CHECKPOINT_FULL: c_int = 1
+comptime SQLITE_CHECKPOINT_RESTART: c_int = 2
+comptime SQLITE_CHECKPOINT_TRUNCATE: c_int = 3
+
 
 @fieldwise_init
 struct Null(
@@ -238,6 +245,62 @@ __enum ThreadMode(Equatable, ImplicitlyCopyable, Writable):
                 w.write("NOMUTEX")
             case .full_mutex:
                 w.write("FULLMUTEX")
+
+
+__enum CheckpointMode(Equatable, ImplicitlyCopyable, Writable):
+    """SQLite WAL checkpoint mode for `Database.wal_checkpoint()`."""
+
+    case passive
+    case full
+    case restart
+    case truncate
+
+    @inline(.always)
+    def raw_code(self) -> c_int:
+        match self:
+            case .passive:
+                return SQLITE_CHECKPOINT_PASSIVE
+            case .full:
+                return SQLITE_CHECKPOINT_FULL
+            case .restart:
+                return SQLITE_CHECKPOINT_RESTART
+            case .truncate:
+                return SQLITE_CHECKPOINT_TRUNCATE
+
+    def write_to(self, mut w: Some[Writer]):
+        match self:
+            case .passive:
+                w.write("PASSIVE")
+            case .full:
+                w.write("FULL")
+            case .restart:
+                w.write("RESTART")
+            case .truncate:
+                w.write("TRUNCATE")
+
+
+@fieldwise_init
+struct CheckpointResult(
+    Copyable,
+    Equatable,
+    ImplicitlyCopyable,
+    Movable,
+    TrivialRegisterPassable,
+    Writable,
+):
+    """Frame counts returned by `Database.wal_checkpoint()`."""
+
+    var log_frames: Int32
+    var checkpointed_frames: Int32
+
+    def write_to(self, mut w: Some[Writer]):
+        w.write(
+            "CheckpointResult(log_frames=",
+            self.log_frames,
+            ", checkpointed_frames=",
+            self.checkpointed_frames,
+            ")",
+        )
 
 
 struct OpenOptions(Copyable, Movable):

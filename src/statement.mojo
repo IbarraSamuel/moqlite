@@ -204,6 +204,32 @@ struct Statement[origin: ImmOrigin](Movable):
     def parameter_count(self) -> Int:
         return Int(self._api[].bind_parameter_count(self._stmt))
 
+    @inline(.always)
+    def is_readonly(self) -> Bool:
+        """Return `True` if this statement makes no direct database writes."""
+        return self._api[].stmt_readonly(self._stmt) != 0
+
+    @inline(.always)
+    def is_busy(self) -> Bool:
+        """Return `True` if this statement has been stepped and not yet reset/finished.
+        """
+        return self._api[].stmt_busy(self._stmt) != 0
+
+    def expanded_sql(self) -> Optional[String]:
+        """Return the SQL text with currently bound parameters expanded, or `None` on OOM.
+        """
+        if case .Some(ptr) = self._api[].expanded_sql(self._stmt):
+            var s = String(
+                StringSpan[ImmUntrackedOrigin](
+                    unsafe_from_utf8=CStringSpan[ImmUntrackedOrigin](
+                        unsafe_from_ptr=ptr
+                    )
+                )
+            )
+            self._api[].free(ptr)
+            return s^
+        return None
+
     def parameter_index(self, name: StringSpan) raises SqliteError -> Int:
         """Look up 1-based parameter index for a named placeholder (e.g. `:id`, `@name`, `$x`).
         """
