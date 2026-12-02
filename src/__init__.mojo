@@ -35,6 +35,7 @@ from .constants import (
     SQLITE_READONLY_DBMOVED,
     SQLITE_READONLY_RECOVERY,
     SQLITE_ROW,
+    SQLITE_TOOBIG,
     Synchronous,
     ThreadMode,
     TransactionMode,

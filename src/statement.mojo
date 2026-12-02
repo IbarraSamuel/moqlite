@@ -15,6 +15,7 @@ from .constants import (
     SQLITE_OK,
     SQLITE_ROW,
     SQLITE_STATIC,
+    SQLITE_TOOBIG,
     SQLITE_TRANSIENT,
 )
 from .error import SqliteError
@@ -205,11 +206,30 @@ struct Statement[origin: ImmOrigin](Movable):
     ) raises SqliteError:
         """Bind UTF-8 bytes directly (`SQLITE_TRANSIENT` — SQLite copies safely).
         """
+        var n = len(bytes)
+        if n == 0:
+            var empty: StaticString = ""
+            var rc = self._api[].bind_text(
+                self._stmt,
+                c_int(index),
+                empty.unsafe_ptr(),
+                c_int(0),
+                SQLITE_STATIC,
+            )
+            if rc != SQLITE_OK:
+                raise self._error(rc, "bind_text")
+            return
+        if n > Int(Int32.max):
+            raise SqliteError.library(
+                "bind_text",
+                String("Text value exceeds SQLite 32-bit bind length limit."),
+                code=SQLITE_TOOBIG,
+            )
         var rc = self._api[].bind_text(
             self._stmt,
             c_int(index),
             bytes.unsafe_ptr(),
-            c_int(len(bytes)),
+            c_int(n),
             SQLITE_TRANSIENT,
         )
         if rc != SQLITE_OK:
@@ -232,11 +252,30 @@ struct Statement[origin: ImmOrigin](Movable):
             `step()`/`run()` completes (beware Mojo ASAP destruction).
         """
         var bytes = value.as_bytes()
+        var n = len(bytes)
+        if n == 0:
+            var empty: StaticString = ""
+            var rc = self._api[].bind_text(
+                self._stmt,
+                c_int(index),
+                empty.unsafe_ptr(),
+                c_int(0),
+                SQLITE_STATIC,
+            )
+            if rc != SQLITE_OK:
+                raise self._error(rc, "bind_text_static")
+            return
+        if n > Int(Int32.max):
+            raise SqliteError.library(
+                "bind_text_static",
+                String("Text value exceeds SQLite 32-bit bind length limit."),
+                code=SQLITE_TOOBIG,
+            )
         var rc = self._api[].bind_text(
             self._stmt,
             c_int(index),
             bytes.unsafe_ptr(),
-            c_int(len(bytes)),
+            c_int(n),
             SQLITE_STATIC,
         )
         if rc != SQLITE_OK:
@@ -256,11 +295,30 @@ struct Statement[origin: ImmOrigin](Movable):
         mut self, index: Int, bytes: Span[Byte, _]
     ) raises SqliteError:
         """Bind a raw binary BLOB (`SQLITE_TRANSIENT`)."""
+        var n = len(bytes)
+        if n == 0:
+            var empty: StaticString = ""
+            var rc = self._api[].bind_blob(
+                self._stmt,
+                c_int(index),
+                empty.unsafe_ptr(),
+                c_int(0),
+                SQLITE_STATIC,
+            )
+            if rc != SQLITE_OK:
+                raise self._error(rc, "bind_blob")
+            return
+        if n > Int(Int32.max):
+            raise SqliteError.library(
+                "bind_blob",
+                String("BLOB value exceeds SQLite 32-bit bind length limit."),
+                code=SQLITE_TOOBIG,
+            )
         var rc = self._api[].bind_blob(
             self._stmt,
             c_int(index),
             bytes.unsafe_ptr(),
-            c_int(len(bytes)),
+            c_int(n),
             SQLITE_TRANSIENT,
         )
         if rc != SQLITE_OK:
@@ -276,11 +334,30 @@ struct Statement[origin: ImmOrigin](Movable):
             Caller must keep the backing storage of `bytes` alive until after
             `step()`/`run()` completes (beware Mojo ASAP destruction).
         """
+        var n = len(bytes)
+        if n == 0:
+            var empty: StaticString = ""
+            var rc = self._api[].bind_blob(
+                self._stmt,
+                c_int(index),
+                empty.unsafe_ptr(),
+                c_int(0),
+                SQLITE_STATIC,
+            )
+            if rc != SQLITE_OK:
+                raise self._error(rc, "bind_blob_static")
+            return
+        if n > Int(Int32.max):
+            raise SqliteError.library(
+                "bind_blob_static",
+                String("BLOB value exceeds SQLite 32-bit bind length limit."),
+                code=SQLITE_TOOBIG,
+            )
         var rc = self._api[].bind_blob(
             self._stmt,
             c_int(index),
             bytes.unsafe_ptr(),
-            c_int(len(bytes)),
+            c_int(n),
             SQLITE_STATIC,
         )
         if rc != SQLITE_OK:
@@ -378,8 +455,10 @@ struct Statement[origin: ImmOrigin](Movable):
 
     @inline(.always)
     def run(mut self) raises SqliteError:
-        """Step a non-query statement (INSERT/UPDATE/DELETE) to completion."""
-        _ = self.step()
+        """Step a statement to completion (`SQLITE_DONE`), draining any yielded rows.
+        """
+        while self.step():
+            pass
 
     @inline(.always)
     def row(self) -> Row[origin_of(self)]:
@@ -548,10 +627,14 @@ struct Statement[origin: ImmOrigin](Movable):
             return _decode_struct_positional[T](self._api[], self._stmt)
 
     def query_one[T: Movable & Deinitable](mut self) raises SqliteError -> T:
-        """Fetch exactly one row decoded as `T`, raising if no row is returned.
+        """Fetch exactly one row decoded as `T`, raising if 0 or >1 rows are returned.
         """
         guard case .Some(var val) = self.query_opt[T]() else:
             raise SqliteError.library(
                 "query_one", String("Query returned no rows.")
+            )
+        if self.step():
+            raise SqliteError.library(
+                "query_one", String("Query returned more than one row.")
             )
         return val^

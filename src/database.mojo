@@ -7,11 +7,94 @@ from std.memory import Pointer
 from .constants import (
     OpenOptions,
     SQLITE_OK,
+    SQLITE_TOOBIG,
     TransactionMode,
 )
 from .error import SqliteError
 from .ffi import _SqliteApi, _db_error
 from .statement import Statement
+
+
+def _has_trailing_sql(sql: Span[Byte, _], tail_addr: Int) -> Bool:
+    var start_addr = Int(sql.unsafe_ptr())
+    var length = len(sql)
+    var end_addr = start_addr + length
+    if tail_addr <= start_addr or tail_addr >= end_addr:
+        return False
+    var idx = tail_addr - start_addr
+    while idx < length:
+        var b = sql[idx]
+        if (
+            b == Byte(0x20)
+            or b == Byte(0x09)
+            or b == Byte(0x0A)
+            or b == Byte(0x0D)
+            or b == Byte(0x0C)
+            or b == Byte(0x0B)
+            or b == Byte(0x00)
+        ):
+            idx += 1
+            continue
+        # Skip `-- ...` line comments
+        if b == Byte(0x2D) and idx + 1 < length and sql[idx + 1] == Byte(0x2D):
+            idx += 2
+            while idx < length and sql[idx] != Byte(0x0A):
+                idx += 1
+            continue
+        # Skip `/* ... */` block comments
+        if b == Byte(0x2F) and idx + 1 < length and sql[idx + 1] == Byte(0x2A):
+            idx += 2
+            while idx + 1 < length and not (
+                sql[idx] == Byte(0x2A) and sql[idx + 1] == Byte(0x2F)
+            ):
+                idx += 1
+            idx = idx + 2 if idx + 1 < length else length
+            continue
+        return True
+    return False
+
+
+@inline(.always)
+def _prepare_stmt[
+    origin: ImmOrigin
+](
+    api: Pointer[_SqliteApi, origin], db: Int, sql: Span[Byte, _]
+) raises SqliteError -> Statement[origin]:
+    var n = len(sql)
+    if n == 0:
+        raise SqliteError.library("prepare", String("SQL string is empty."))
+    if n > Int(Int32.max):
+        raise SqliteError.library(
+            "prepare",
+            String("SQL string exceeds SQLite 32-bit length limit."),
+            code=SQLITE_TOOBIG,
+        )
+    var stmt_handle: Int = 0
+    var tail_addr: Int = 0
+    var rc = api[].prepare_v2(
+        db,
+        sql.unsafe_ptr(),
+        c_int(n),
+        Pointer(to=stmt_handle),
+        Pointer(to=tail_addr),
+    )
+    if rc != SQLITE_OK:
+        raise _db_error(api[], db, rc, "prepare")
+    if stmt_handle == 0:
+        raise SqliteError.library(
+            "prepare", String("SQL string contained no executable statement.")
+        )
+    if _has_trailing_sql(sql, tail_addr):
+        _ = api[].finalize(stmt_handle)
+        raise SqliteError.library(
+            "prepare",
+            String(
+                "Multiple SQL statements are not supported by"
+                " prepare()/execute(); use Database.exec() for"
+                " multi-statement scripts."
+            ),
+        )
+    return Statement[origin](api, db, stmt_handle)
 
 
 def _normalize_sqlite_path(database_url: StringSpan) -> Tuple[String, Bool]:
@@ -114,17 +197,7 @@ struct Transaction[origin: ImmOrigin](Movable):
         self, sql: Span[Byte, _]
     ) raises SqliteError -> Statement[Self.origin]:
         """Prepare a statement within this transaction."""
-        var stmt_handle: Int = 0
-        var rc = self._api[].prepare_v2(
-            self._db,
-            sql.unsafe_ptr(),
-            c_int(len(sql)),
-            Pointer(to=stmt_handle),
-            Int(0),
-        )
-        if rc != SQLITE_OK:
-            raise _db_error(self._api[], self._db, rc, "prepare")
-        return Statement[Self.origin](self._api, self._db, stmt_handle)
+        return _prepare_stmt(self._api, self._db, sql)
 
     @inline(.always)
     def prepare(
@@ -317,19 +390,7 @@ struct Database(Movable):
     ) raises SqliteError -> Statement[origin_of(self._api)]:
         """Prepare a parameterized SQL statement directly from UTF-8 bytes (zero allocation).
         """
-        var stmt_handle: Int = 0
-        var rc = self._api.prepare_v2(
-            self._db,
-            sql.unsafe_ptr(),
-            c_int(len(sql)),
-            Pointer(to=stmt_handle),
-            Int(0),
-        )
-        if rc != SQLITE_OK:
-            raise _db_error(self._api, self._db, rc, "prepare")
-        return Statement[origin_of(self._api)](
-            Pointer(to=self._api), self._db, stmt_handle
-        )
+        return _prepare_stmt(Pointer(to=self._api), self._db, sql)
 
     @inline(.always)
     def prepare(

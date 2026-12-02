@@ -186,6 +186,14 @@ def _decode_column[
         )
 
 
+def _non_skipped_field_count[T: AnyType]() -> Int:
+    var count = 0
+    comptime for fi in range(reflect[T].field_count()):
+        comptime if not _field_is_skipped[T, fi]():
+            count += 1
+    return count
+
+
 def _decode_struct_positional[
     T: Movable & Deinitable
 ](api: _SqliteApi, stmt: Int) raises SqliteError -> T:
@@ -196,7 +204,19 @@ def _decode_struct_positional[
         t"moqlite: expected struct type, got '{r.name()}'"
     )
     comptime nfields = r.field_count()
+    comptime expected_cols = _non_skipped_field_count[T]()
     comptime ftypes = r.field_types()
+
+    var actual_cols = Int(api.column_count(stmt))
+    if actual_cols < expected_cols:
+        raise SqliteError.library(
+            "decode",
+            String(
+                t"Column count mismatch for struct '{r.name()}': expected at"
+                t" least {expected_cols} columns, got {actual_cols}."
+            ),
+            code=SQLITE_MISMATCH,
+        )
 
     var storage = MaybeUninit[T]()
     var struct_ptr = storage.unsafe_ptr()

@@ -16,6 +16,7 @@ comptime SQLITE_INTERRUPT: c_int = 9
 comptime SQLITE_CORRUPT: c_int = 11
 comptime SQLITE_FULL: c_int = 13
 comptime SQLITE_CANTOPEN: c_int = 14
+comptime SQLITE_TOOBIG: c_int = 18
 comptime SQLITE_CONSTRAINT: c_int = 19
 comptime SQLITE_MISMATCH: c_int = 20
 comptime SQLITE_MISUSE: c_int = 21
