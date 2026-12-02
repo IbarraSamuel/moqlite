@@ -218,7 +218,7 @@ struct Statement[origin: ImmOrigin](Movable):
     def expanded_sql(self) -> Optional[String]:
         """Return the SQL text with currently bound parameters expanded, or `None` on OOM.
         """
-        if case .Some(ptr) = self._api[].expanded_sql(self._stmt):
+        if case .some(ptr) = self._api[].expanded_sql(self._stmt):
             var s = String(
                 StringSpan[ImmUntrackedOrigin](
                     unsafe_from_utf8=CStringSpan[ImmUntrackedOrigin](
@@ -294,7 +294,7 @@ struct Statement[origin: ImmOrigin](Movable):
     def bind_optional_int64(
         mut self, index: Int, value: Optional[Int64]
     ) raises SqliteError:
-        if case .Some(v) = value:
+        if case .some(v) = value:
             self.bind_int64(index, v)
         else:
             self.bind_null(index)
@@ -384,7 +384,7 @@ struct Statement[origin: ImmOrigin](Movable):
     def bind_optional_text(
         mut self, index: Int, value: Optional[String]
     ) raises SqliteError:
-        if case .Some(ref v) = value:
+        if case .some(ref v) = value:
             self.bind_text(index, v.as_bytes())
         else:
             self.bind_null(index)
@@ -768,7 +768,7 @@ struct Statement[origin: ImmOrigin](Movable):
     def check_error(self) raises SqliteError:
         """Raise any `SqliteError` captured during the most recent `rows()` iteration.
         """
-        if case .Some(err) = self._last_iter_error:
+        if case .some(err) = self._last_iter_error:
             raise err
 
     @inline(.always)
@@ -778,7 +778,7 @@ struct Statement[origin: ImmOrigin](Movable):
     @inline(.always)
     def column_name(self, col: Int) -> StringSpan[origin_of(self)]:
         """Borrow the SQL name of result column `col` zero-copy."""
-        if case .Some(p) = self._api[].column_name(self._stmt, c_int(col)):
+        if case .some(p) = self._api[].column_name(self._stmt, c_int(col)):
             return StringSpan[origin_of(self)](
                 unsafe_from_utf8=CStringSpan[origin_of(self)](
                     unsafe_from_ptr=p.unsafe_origin_cast[origin_of(self)]()
@@ -934,7 +934,7 @@ struct Statement[origin: ImmOrigin](Movable):
     def query_one[T: Movable & Deinitable](mut self) raises SqliteError -> T:
         """Fetch exactly one row decoded as `T`, raising if 0 or >1 rows are returned.
         """
-        guard case .Some(var val) = self.query_opt[T]() else:
+        guard case .some(var val) = self.query_opt[T]() else:
             raise SqliteError.library(
                 "query_one", String("Query returned no rows.")
             )
@@ -949,7 +949,7 @@ struct Statement[origin: ImmOrigin](Movable):
     ](mut self) raises SqliteError -> T:
         """Fetch exactly one row decoded by SQL column name as `T`, raising if 0 or >1 rows.
         """
-        guard case .Some(var val) = self.query_opt_by_name[T]() else:
+        guard case .some(var val) = self.query_opt_by_name[T]() else:
             raise SqliteError.library(
                 "query_one_by_name", String("Query returned no rows.")
             )

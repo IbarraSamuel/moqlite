@@ -66,7 +66,7 @@ def _col_bytes[
             unsafe_ptr=ImmPointer[Byte, origin].unsafe_dangling(),
             length=0,
         )
-    guard case .Some(ptr) = api.column_text(stmt, c_int(col)) else:
+    guard case .some(ptr) = api.column_text(stmt, c_int(col)) else:
         return Span[Byte, origin](
             unsafe_ptr=ImmPointer[Byte, origin].unsafe_dangling(),
             length=0,
@@ -91,7 +91,7 @@ def _col_blob_bytes[
             unsafe_ptr=ImmPointer[Byte, origin].unsafe_dangling(),
             length=0,
         )
-    guard case .Some(ptr) = api.column_blob(stmt, c_int(col)) else:
+    guard case .some(ptr) = api.column_blob(stmt, c_int(col)) else:
         return Span[Byte, origin](
             unsafe_ptr=ImmPointer[Byte, origin].unsafe_dangling(),
             length=0,
@@ -356,7 +356,7 @@ def _resolve_struct_column_map[
 
     var names = List[StringSpan[ImmUntrackedOrigin]](capacity=col_count)
     for c in range(col_count):
-        if case .Some(p) = api.column_name(stmt, c_int(c)):
+        if case .some(p) = api.column_name(stmt, c_int(c)):
             names.append(
                 StringSpan[ImmUntrackedOrigin](
                     unsafe_from_utf8=CStringSpan[ImmUntrackedOrigin](
@@ -462,7 +462,7 @@ struct Row[origin: ImmOrigin](
 
     @inline(.always)
     def column_name(self, col: Int) -> StringSpan[Self.origin]:
-        if case .Some(p) = self._api[].column_name(self._stmt, c_int(col)):
+        if case .some(p) = self._api[].column_name(self._stmt, c_int(col)):
             return StringSpan[Self.origin](
                 unsafe_from_utf8=CStringSpan[Self.origin](
                     unsafe_from_ptr=p.unsafe_origin_cast[Self.origin]()
@@ -570,7 +570,7 @@ struct Row[origin: ImmOrigin](
         T: Movable & Deinitable
     ](self, name: StringSpan) raises SqliteError -> T:
         """Read column by SQL name as `T`."""
-        guard case .Some(c) = self.column_index(name) else:
+        guard case .some(c) = self.column_index(name) else:
             raise SqliteError.library(
                 "row.get",
                 String(t"Column '{name}' not found in result row."),
@@ -584,7 +584,7 @@ struct Row[origin: ImmOrigin](
 
     def get_value(self, name: StringSpan) raises SqliteError -> SqlValue:
         """Decode column by SQL name dynamically into a `SqlValue`."""
-        guard case .Some(c) = self.column_index(name) else:
+        guard case .some(c) = self.column_index(name) else:
             raise SqliteError.library(
                 "row.get_value",
                 String(t"Column '{name}' not found in result row."),

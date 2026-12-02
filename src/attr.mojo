@@ -57,7 +57,7 @@ def _field_column_name[T: AnyType, idx: Int]() -> StaticString:
         comptime for i in range(FT.length):
             comptime if FT[i] == _SqlColumn:
                 renamed = rebind[_SqlColumn](attrs[i]).name
-        if case .Some(col) = renamed:
+        if case .some(col) = renamed:
             return col
     return reflect[T].field_names()[idx]
 

@@ -636,9 +636,9 @@ struct Database(Movable):
             or db._api.db_readonly(db._db, main_c.unsafe_ptr()) == 1
         )
         if not is_readonly:
-            if case .Some(jm) = options.journal_mode:
+            if case .some(jm) = options.journal_mode:
                 db.exec(jm.pragma_sql())
-            if case .Some(sync) = options.synchronous:
+            if case .some(sync) = options.synchronous:
                 db.exec(sync.pragma_sql())
         if options.foreign_keys:
             db.exec("PRAGMA foreign_keys = ON;")

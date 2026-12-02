@@ -47,7 +47,7 @@ struct _CVoidSym(TrivialRegisterPassable):
 def _resolve_void(
     lib: OwnedDLHandle, name: StaticString
 ) raises SqliteError -> _CVoidSym:
-    guard case .Some(sym) = lib.get_symbol[NoneType](name) else:
+    guard case .some(sym) = lib.get_symbol[NoneType](name) else:
         raise SqliteError.library(
             "dlsym", String(t"libsqlite3 symbol not found: '{name}'")
         )
@@ -57,7 +57,7 @@ def _resolve_void(
 def _resolve[
     Ret: RegisterPassable
 ](lib: OwnedDLHandle, name: StaticString) raises SqliteError -> _CSym[Ret]:
-    guard case .Some(sym) = lib.get_symbol[NoneType](name) else:
+    guard case .some(sym) = lib.get_symbol[NoneType](name) else:
         raise SqliteError.library(
             "dlsym", String(t"libsqlite3 symbol not found: '{name}'")
         )
@@ -67,7 +67,7 @@ def _resolve[
 def _open_sqlite_lib(
     custom_path: Optional[String],
 ) raises SqliteError -> OwnedDLHandle:
-    if case .Some(ref p) = custom_path:
+    if case .some(ref p) = custom_path:
         try:
             return OwnedDLHandle(p)
         except err:

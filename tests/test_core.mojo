@@ -345,7 +345,7 @@ def test_statement_inspection_and_row_helpers() raises:
     ins.bind_all("cpu", 98.5, True, blob_in)
     var expanded = ins.expanded_sql()
     assert_true(Bool(expanded))
-    if case .Some(ref sql_txt) = expanded:
+    if case .some(ref sql_txt) = expanded:
         assert_true(Bool(sql_txt.find("'cpu'")))
     ins.run()
     ins.reset()

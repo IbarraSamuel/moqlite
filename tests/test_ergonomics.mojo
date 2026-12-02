@@ -137,7 +137,7 @@ def test_variadic_execute_and_struct_reflection() raises:
         Int64(1),
     )
     assert_true(Bool(found))
-    if case .Some(ref p) = found:
+    if case .some(ref p) = found:
         assert_equal(p.name, "Oakley")
 
     var missing = db.query_opt[Product](
@@ -242,7 +242,7 @@ def test_row_iter_error_capture_and_try_next() raises:
         "SELECT 1 AS n UNION ALL SELECT 2 AS n UNION ALL SELECT 3 AS n"
     )
     var total: Int64 = 0
-    while case .Some(row) = ok_stmt.try_next():
+    while case .some(row) = ok_stmt.try_next():
         total += row.get_int64(0)
     assert_equal(total, Int64(6))
 
@@ -275,7 +275,7 @@ def test_row_iter_error_capture_and_try_next() raises:
     var first_val: Int64 = 0
     var caught_try_next = False
     try:
-        while case .Some(row) = st2.try_next():
+        while case .some(row) = st2.try_next():
             first_val = row.get_int64(0)
             seen2 += 1
     except err:
@@ -393,7 +393,7 @@ def test_by_name_single_row_and_streaming_reader() raises:
         Int64(2),
     )
     assert_true(Bool(opt_found))
-    if case .Some(ref p) = opt_found:
+    if case .some(ref p) = opt_found:
         assert_equal(p.name, "Beta")
         assert_false(Bool(p.note))
 
@@ -408,7 +408,7 @@ def test_by_name_single_row_and_streaming_reader() raises:
         "SELECT id, product_name, price, note FROM products ORDER BY id"
     )
     var pos_count = 0
-    while case .Some(p) = st_pos.try_next_as[Product]():
+    while case .some(p) = st_pos.try_next_as[Product]():
         pos_count += 1
         assert_true(p.price > 0.0)
     assert_equal(pos_count, 2)
@@ -418,7 +418,7 @@ def test_by_name_single_row_and_streaming_reader() raises:
     )
     var reader = st_named.rows_by_name[Product]()
     var names_seen = List[String]()
-    while case .Some(p) = reader.try_next():
+    while case .some(p) = reader.try_next():
         names_seen.append(p.name.copy())
     assert_equal(len(names_seen), 2)
     assert_equal(names_seen[0], "Alpha")
