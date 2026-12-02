@@ -62,15 +62,28 @@ struct RowIter[stmt_origin: MutOrigin, api_origin: ImmOrigin](
 
     @inline(.always)
     def __next__(mut self) raises StopIteration -> Self.Element:
+        var has_row: Bool
         try:
-            if not self._stmt[].step():
-                raise StopIteration()
-        except:
+            has_row = self._stmt[].step()
+        except err:
+            self._stmt[]._last_iter_error = err^
+            raise StopIteration()
+        if not has_row:
             raise StopIteration()
         return Row[ImmOrigin(Self.stmt_origin)](
             self._stmt[]._api.unsafe_origin_cast[ImmOrigin(Self.stmt_origin)](),
             self._stmt[]._stmt,
         )
+
+    @inline(.always)
+    def error(self) -> Optional[SqliteError]:
+        """Return the `SqliteError` that terminated iteration, if any."""
+        return self._stmt[].last_error()
+
+    @inline(.always)
+    def check(self) raises SqliteError:
+        """Raise the `SqliteError` captured during iteration, if any."""
+        self._stmt[].check_error()
 
 
 struct Statement[origin: ImmOrigin](Movable):
@@ -87,6 +100,7 @@ struct Statement[origin: ImmOrigin](Movable):
     var _api: Pointer[_SqliteApi, Self.origin]
     var _db: Int
     var _stmt: Int
+    var _last_iter_error: Optional[SqliteError]
 
     @inline(.always)
     def __init__(
@@ -98,6 +112,7 @@ struct Statement[origin: ImmOrigin](Movable):
         self._api = api
         self._db = db
         self._stmt = stmt
+        self._last_iter_error = None
 
     def __deinit__(deinit self):
         if self._stmt != 0:
@@ -113,6 +128,7 @@ struct Statement[origin: ImmOrigin](Movable):
     def reset(mut self) raises SqliteError:
         """Reset the prepared statement so it can be stepped again without re-preparing.
         """
+        self._last_iter_error = None
         var rc = self._api[].reset(self._stmt)
         if rc != SQLITE_OK:
             raise self._error(rc, "reset")
@@ -373,9 +389,42 @@ struct Statement[origin: ImmOrigin](Movable):
         )
 
     @inline(.always)
+    def try_next(
+        mut self,
+    ) raises SqliteError -> Optional[Row[ImmOrigin(origin_of(self))]]:
+        """Advance statement and return the next `Row`, or `None` when done.
+
+        Unlike `rows()`, SQLite errors during `step()` are raised directly.
+        """
+        if not self.step():
+            return None
+        return Row[ImmOrigin(origin_of(self))](
+            self._api.unsafe_origin_cast[ImmOrigin(origin_of(self))](),
+            self._stmt,
+        )
+
+    @inline(.always)
     def rows(mut self) -> RowIter[origin_of(self), Self.origin]:
-        """Iterate over all remaining result rows as lightweight `Row` views."""
+        """Iterate over all remaining result rows as lightweight `Row` views.
+
+        Call `stmt.check_error()` (or `it.check()`) after the loop to surface
+        any `SqliteError` that terminated stepping, or use `try_next()`.
+        """
+        self._last_iter_error = None
         return RowIter[origin_of(self), Self.origin](Pointer(to=self))
+
+    @inline(.always)
+    def last_error(self) -> Optional[SqliteError]:
+        """Return the `SqliteError` captured by the most recent `rows()` iteration, if any.
+        """
+        return self._last_iter_error
+
+    @inline(.always)
+    def check_error(self) raises SqliteError:
+        """Raise any `SqliteError` captured during the most recent `rows()` iteration.
+        """
+        if case .Some(err) = self._last_iter_error:
+            raise err
 
     @inline(.always)
     def column_count(self) -> Int:
