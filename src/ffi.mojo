@@ -10,6 +10,9 @@ from std.memory import ImmPointer, MutPointer, Pointer
 from std.os import getenv
 from std.sys.info import CompilationTarget
 
+from .constants import SQLITE_CANTOPEN
+from .error import SqliteError
+
 
 @fieldwise_init
 struct _CSym[Ret: RegisterPassable](TrivialRegisterPassable):
@@ -28,15 +31,24 @@ struct _CSym[Ret: RegisterPassable](TrivialRegisterPassable):
 
 def _resolve[
     Ret: RegisterPassable
-](lib: OwnedDLHandle, name: StaticString) raises -> _CSym[Ret]:
+](lib: OwnedDLHandle, name: StaticString) raises SqliteError -> _CSym[Ret]:
     guard case .Some(sym) = lib.get_symbol[NoneType](name) else:
-        raise Error(String(t"libsqlite3 symbol not found: '{name}'"))
+        raise SqliteError.library(
+            "dlsym", String(t"libsqlite3 symbol not found: '{name}'")
+        )
     return _CSym[Ret](sym.unsafe_origin_cast[ImmUntrackedOrigin]())
 
 
-def _open_sqlite_lib(custom_path: Optional[String]) raises -> OwnedDLHandle:
+def _open_sqlite_lib(
+    custom_path: Optional[String],
+) raises SqliteError -> OwnedDLHandle:
     if case .Some(ref p) = custom_path:
-        return OwnedDLHandle(p)
+        try:
+            return OwnedDLHandle(p)
+        except err:
+            raise SqliteError.library(
+                "dlopen", String(err), code=SQLITE_CANTOPEN
+            )
 
     # Prefer conda/pixi-packaged libsqlite if CONDA_PREFIX is active, falling back
     # to the system dynamic library path.
@@ -50,7 +62,21 @@ def _open_sqlite_lib(custom_path: Optional[String]) raises -> OwnedDLHandle:
             return OwnedDLHandle(conda_lib)
         except:
             pass
-    return OwnedDLHandle(LIB_NAME)
+    try:
+        return OwnedDLHandle(LIB_NAME)
+    except err:
+        raise SqliteError.library("dlopen", String(err), code=SQLITE_CANTOPEN)
+
+
+@inline(.never)
+def _db_error(
+    api: _SqliteApi, db: Int, rc: c_int, operation: StaticString
+) -> SqliteError:
+    var ext_rc = api.extended_errcode(db) if db != 0 else rc
+    var msg = String(
+        unsafe_from_utf8_ptr=api.errmsg(db)
+    ) if db != 0 else String(t"SQLite error code {rc}")
+    return SqliteError.from_raw(rc, ext_rc, operation, msg^)
 
 
 struct _SqliteApi(Movable):
@@ -91,7 +117,9 @@ struct _SqliteApi(Movable):
     var get_autocommit: _CSym[c_int]
     var libversion: _CSym[ImmPointer[UInt8, ImmUntrackedOrigin]]
 
-    def __init__(out self, custom_path: Optional[String] = None) raises:
+    def __init__(
+        out self, custom_path: Optional[String] = None
+    ) raises SqliteError:
         var lib = _open_sqlite_lib(custom_path)
         self.open_v2 = _resolve[c_int](lib, "sqlite3_open_v2")
         self.close_v2 = _resolve[c_int](lib, "sqlite3_close_v2")

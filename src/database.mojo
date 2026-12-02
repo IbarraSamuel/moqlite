@@ -9,7 +9,8 @@ from .constants import (
     SQLITE_OK,
     TransactionMode,
 )
-from .ffi import _SqliteApi
+from .error import SqliteError
+from .ffi import _SqliteApi, _db_error
 from .statement import Statement
 
 
@@ -49,7 +50,7 @@ struct Transaction[origin: ImmOrigin](Movable):
         api: Pointer[_SqliteApi, Self.origin],
         db: Int,
         mode: TransactionMode,
-    ) raises:
+    ) raises SqliteError:
         self._api = api
         self._db = db
         self._active = False
@@ -58,8 +59,7 @@ struct Transaction[origin: ImmOrigin](Movable):
             db, sql_c.as_c_string_span().ptr(), Int(0), Int(0), Int(0)
         )
         if rc != SQLITE_OK:
-            var msg = String(unsafe_from_utf8_ptr=api[].errmsg(db))
-            raise Error(String(t"BEGIN transaction failed ({rc}): {msg}"))
+            raise _db_error(api[], db, rc, "begin")
         self._active = True
 
     def __deinit__(deinit self):
@@ -69,7 +69,7 @@ struct Transaction[origin: ImmOrigin](Movable):
                 self._db, sql_c.as_c_string_span().ptr(), Int(0), Int(0), Int(0)
             )
 
-    def commit(deinit self) raises:
+    def commit(deinit self) raises SqliteError:
         """Commit the transaction (`deinit self` skips `__deinit__` rollback).
         """
         if not self._active:
@@ -79,10 +79,9 @@ struct Transaction[origin: ImmOrigin](Movable):
             self._db, sql_c.as_c_string_span().ptr(), Int(0), Int(0), Int(0)
         )
         if rc != SQLITE_OK:
-            var msg = String(unsafe_from_utf8_ptr=self._api[].errmsg(self._db))
-            raise Error(String(t"COMMIT transaction failed ({rc}): {msg}"))
+            raise _db_error(self._api[], self._db, rc, "commit")
 
-    def rollback(deinit self) raises:
+    def rollback(deinit self) raises SqliteError:
         """Explicitly roll back the transaction (`deinit self` skips `__deinit__`).
         """
         if not self._active:
@@ -92,11 +91,12 @@ struct Transaction[origin: ImmOrigin](Movable):
             self._db, sql_c.as_c_string_span().ptr(), Int(0), Int(0), Int(0)
         )
         if rc != SQLITE_OK:
-            var msg = String(unsafe_from_utf8_ptr=self._api[].errmsg(self._db))
-            raise Error(String(t"ROLLBACK transaction failed ({rc}): {msg}"))
+            raise _db_error(self._api[], self._db, rc, "rollback")
 
     @inline(.always)
-    def prepare(self, sql: Span[Byte, _]) raises -> Statement[Self.origin]:
+    def prepare(
+        self, sql: Span[Byte, _]
+    ) raises SqliteError -> Statement[Self.origin]:
         """Prepare a statement within this transaction."""
         var stmt_handle: Int = 0
         var rc = self._api[].prepare_v2(
@@ -107,17 +107,18 @@ struct Transaction[origin: ImmOrigin](Movable):
             Int(0),
         )
         if rc != SQLITE_OK:
-            var msg = String(unsafe_from_utf8_ptr=self._api[].errmsg(self._db))
-            raise Error(String(t"sqlite3_prepare_v2 failed ({rc}): {msg}"))
+            raise _db_error(self._api[], self._db, rc, "prepare")
         return Statement[Self.origin](self._api, self._db, stmt_handle)
 
     @inline(.always)
-    def prepare(self, sql: StringSpan) raises -> Statement[Self.origin]:
+    def prepare(
+        self, sql: StringSpan
+    ) raises SqliteError -> Statement[Self.origin]:
         return self.prepare(sql.as_bytes())
 
     def execute[
         *Ts: AnyType
-    ](self, sql: StringSpan, *args: *Ts) raises -> Int64:
+    ](self, sql: StringSpan, *args: *Ts) raises SqliteError -> Int64:
         """Prepare, bind `*args`, execute to completion inside this transaction, and return `changes()`.
         """
         var st = self.prepare(sql)
@@ -127,28 +128,28 @@ struct Transaction[origin: ImmOrigin](Movable):
 
     def query_all[
         T: Copyable & Deinitable, *Ts: AnyType
-    ](self, sql: StringSpan, *args: *Ts) raises -> List[T]:
+    ](self, sql: StringSpan, *args: *Ts) raises SqliteError -> List[T]:
         var st = self.prepare(sql)
         st.bind_all(*args)
         return st.query_all[T]()
 
     def query_opt[
         T: Movable & Deinitable, *Ts: AnyType
-    ](self, sql: StringSpan, *args: *Ts) raises -> Optional[T]:
+    ](self, sql: StringSpan, *args: *Ts) raises SqliteError -> Optional[T]:
         var st = self.prepare(sql)
         st.bind_all(*args)
         return st.query_opt[T]()
 
     def query_one[
         T: Movable & Deinitable, *Ts: AnyType
-    ](self, sql: StringSpan, *args: *Ts) raises -> T:
+    ](self, sql: StringSpan, *args: *Ts) raises SqliteError -> T:
         var st = self.prepare(sql)
         st.bind_all(*args)
         return st.query_one[T]()
 
     def query_scalar[
         T: Movable & Deinitable, *Ts: AnyType
-    ](self, sql: StringSpan, *args: *Ts) raises -> T:
+    ](self, sql: StringSpan, *args: *Ts) raises SqliteError -> T:
         return self.query_one[T](sql, *args)
 
     @inline(.always)
@@ -182,7 +183,7 @@ struct Database(Movable):
     @staticmethod
     def open(
         database_url: StringSpan, options: OpenOptions = OpenOptions()
-    ) raises -> Database:
+    ) raises SqliteError -> Database:
         """Open a SQLite database (file path, `sqlite://...`, or `:memory:`)."""
         var api = _SqliteApi(options.library_path)
         var path = _normalize_sqlite_path(database_url)
@@ -194,12 +195,11 @@ struct Database(Movable):
             Int(0),
         )
         if rc != SQLITE_OK or db_handle == 0:
+            var err = _db_error(api, db_handle, rc, "open")
             if db_handle != 0:
                 _ = api.close_v2(db_handle)
             _ = Bool(api._lib)
-            raise Error(
-                String(t"sqlite3_open_v2('{path}') failed with code {rc}")
-            )
+            raise err^
 
         var db = Database(api^, db_handle)
         if options.busy_timeout_ms > 0:
@@ -214,7 +214,7 @@ struct Database(Movable):
         return db^
 
     @staticmethod
-    def open_in_memory() raises -> Database:
+    def open_in_memory() raises SqliteError -> Database:
         """Open a fresh in-memory SQLite database with foreign keys enabled."""
         return Database.open(":memory:", OpenOptions.in_memory_defaults())
 
@@ -254,7 +254,7 @@ struct Database(Movable):
 
     # --- Low-Level Execution & Prepared Statements ---
 
-    def exec(self, sql: StringSpan) raises:
+    def exec(self, sql: StringSpan) raises SqliteError:
         """Execute one or more semicolon-separated SQL statements."""
         var sql_c = String(sql)
         var rc = self._api.exec(
@@ -265,12 +265,12 @@ struct Database(Movable):
             Int(0),
         )
         if rc != SQLITE_OK:
-            raise Error(String(t"sqlite3_exec failed ({rc}): {self.errmsg()}"))
+            raise _db_error(self._api, self._db, rc, "exec")
 
     @inline(.always)
     def prepare(
         ref self, sql: Span[Byte, _]
-    ) raises -> Statement[origin_of(self._api)]:
+    ) raises SqliteError -> Statement[origin_of(self._api)]:
         """Prepare a parameterized SQL statement directly from UTF-8 bytes (zero allocation).
         """
         var stmt_handle: Int = 0
@@ -282,9 +282,7 @@ struct Database(Movable):
             Int(0),
         )
         if rc != SQLITE_OK:
-            raise Error(
-                String(t"sqlite3_prepare_v2 failed ({rc}): {self.errmsg()}")
-            )
+            raise _db_error(self._api, self._db, rc, "prepare")
         return Statement[origin_of(self._api)](
             Pointer(to=self._api), self._db, stmt_handle
         )
@@ -292,7 +290,7 @@ struct Database(Movable):
     @inline(.always)
     def prepare(
         ref self, sql: StringSpan
-    ) raises -> Statement[origin_of(self._api)]:
+    ) raises SqliteError -> Statement[origin_of(self._api)]:
         """Prepare a parameterized SQL statement from a `StringSpan` (zero allocation).
         """
         return self.prepare(sql.as_bytes())
@@ -301,7 +299,7 @@ struct Database(Movable):
 
     def execute[
         *Ts: AnyType
-    ](ref self, sql: StringSpan, *args: *Ts) raises -> Int64:
+    ](ref self, sql: StringSpan, *args: *Ts) raises SqliteError -> Int64:
         """Prepare, bind `*args`, execute to completion, and return `changes()`.
         """
         var st = self.prepare(sql)
@@ -311,7 +309,7 @@ struct Database(Movable):
 
     def query_all[
         T: Copyable & Deinitable, *Ts: AnyType
-    ](ref self, sql: StringSpan, *args: *Ts) raises -> List[T]:
+    ](ref self, sql: StringSpan, *args: *Ts) raises SqliteError -> List[T]:
         """Prepare, bind `*args`, and decode all rows positionally into `List[T]`.
         """
         var st = self.prepare(sql)
@@ -320,7 +318,7 @@ struct Database(Movable):
 
     def query_all_by_name[
         T: Copyable & Deinitable, *Ts: AnyType
-    ](ref self, sql: StringSpan, *args: *Ts) raises -> List[T]:
+    ](ref self, sql: StringSpan, *args: *Ts) raises SqliteError -> List[T]:
         """Prepare, bind `*args`, and decode all rows by SQL column name into `List[T]`.
         """
         var st = self.prepare(sql)
@@ -329,7 +327,7 @@ struct Database(Movable):
 
     def query_opt[
         T: Movable & Deinitable, *Ts: AnyType
-    ](ref self, sql: StringSpan, *args: *Ts) raises -> Optional[T]:
+    ](ref self, sql: StringSpan, *args: *Ts) raises SqliteError -> Optional[T]:
         """Prepare, bind `*args`, and decode the first row as `Optional[T]`."""
         var st = self.prepare(sql)
         st.bind_all(*args)
@@ -337,7 +335,7 @@ struct Database(Movable):
 
     def query_one[
         T: Movable & Deinitable, *Ts: AnyType
-    ](ref self, sql: StringSpan, *args: *Ts) raises -> T:
+    ](ref self, sql: StringSpan, *args: *Ts) raises SqliteError -> T:
         """Prepare, bind `*args`, and decode a required single row as `T`."""
         var st = self.prepare(sql)
         st.bind_all(*args)
@@ -345,7 +343,7 @@ struct Database(Movable):
 
     def query_scalar[
         T: Movable & Deinitable, *Ts: AnyType
-    ](ref self, sql: StringSpan, *args: *Ts) raises -> T:
+    ](ref self, sql: StringSpan, *args: *Ts) raises SqliteError -> T:
         """Alias for `query_one[T]` for single-column scalar queries like `SELECT COUNT(*)`.
         """
         return self.query_one[T](sql, *args)
@@ -354,18 +352,18 @@ struct Database(Movable):
 
     def transaction(
         ref self, mode: TransactionMode = TransactionMode.immediate
-    ) raises -> Transaction[origin_of(self._api)]:
+    ) raises SqliteError -> Transaction[origin_of(self._api)]:
         """Start an RAII transaction that auto-rolls back on drop unless `tx^.commit()` is called.
         """
         return Transaction[origin_of(self._api)](
             Pointer(to=self._api), self._db, mode
         )
 
-    def begin_immediate(self) raises:
+    def begin_immediate(self) raises SqliteError:
         var st = self.prepare("BEGIN IMMEDIATE;")
         _ = st.step()
 
-    def commit(self) raises:
+    def commit(self) raises SqliteError:
         var st = self.prepare("COMMIT;")
         _ = st.step()
 

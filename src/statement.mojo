@@ -17,7 +17,8 @@ from .constants import (
     SQLITE_STATIC,
     SQLITE_TRANSIENT,
 )
-from .ffi import _SqliteApi
+from .error import SqliteError
+from .ffi import _SqliteApi, _db_error
 from .row import (
     Row,
     _col_blob_bytes,
@@ -100,38 +101,31 @@ struct Statement[origin: ImmOrigin](Movable):
             _ = self._api[].finalize(self._stmt)
 
     @inline(.never)
-    def _errmsg(self) -> String:
-        var ptr = self._api[].errmsg(self._db)
-        return String(unsafe_from_utf8_ptr=ptr)
+    def _error(self, rc: c_int, operation: StaticString) -> SqliteError:
+        return _db_error(self._api[], self._db, rc, operation)
 
     # --- Statement Lifecycle & Reuse ---
 
     @inline(.always)
-    def reset(mut self) raises:
+    def reset(mut self) raises SqliteError:
         """Reset the prepared statement so it can be stepped again without re-preparing.
         """
         var rc = self._api[].reset(self._stmt)
         if rc != SQLITE_OK:
-            raise Error(
-                String(t"sqlite3_reset failed ({rc}): {self._errmsg()}")
-            )
+            raise self._error(rc, "reset")
 
     @inline(.always)
-    def clear_bindings(mut self) raises:
+    def clear_bindings(mut self) raises SqliteError:
         """Reset all bound parameters to SQL `NULL`."""
         var rc = self._api[].clear_bindings(self._stmt)
         if rc != SQLITE_OK:
-            raise Error(
-                String(
-                    t"sqlite3_clear_bindings failed ({rc}): {self._errmsg()}"
-                )
-            )
+            raise self._error(rc, "clear_bindings")
 
     @inline(.always)
     def parameter_count(self) -> Int:
         return Int(self._api[].bind_parameter_count(self._stmt))
 
-    def parameter_index(self, name: StringSpan) raises -> Int:
+    def parameter_index(self, name: StringSpan) raises SqliteError -> Int:
         """Look up 1-based parameter index for a named placeholder (e.g. `:id`, `@name`, `$x`).
         """
         var name_c = String(name)
@@ -141,67 +135,55 @@ struct Statement[origin: ImmOrigin](Movable):
             )
         )
         if idx == 0:
-            raise Error(
-                String(t"moqlite: named parameter '{name}' not found in SQL.")
+            raise SqliteError.library(
+                "parameter_index",
+                String(t"Named parameter '{name}' not found in SQL."),
             )
         return idx
 
     # --- Direct Parameter Binding (1-based index) ---
 
     @inline(.always)
-    def bind_int64(mut self, index: Int, value: Int64) raises:
+    def bind_int64(mut self, index: Int, value: Int64) raises SqliteError:
         """Bind a 64-bit integer to 1-based parameter `index`."""
         var rc = self._api[].bind_int64(self._stmt, c_int(index), value)
         if rc != SQLITE_OK:
-            raise Error(
-                String(
-                    t"sqlite3_bind_int64({index}) failed ({rc}):"
-                    t" {self._errmsg()}"
-                )
-            )
+            raise self._error(rc, "bind_int64")
 
     @inline(.always)
-    def bind_int(mut self, index: Int, value: Int) raises:
+    def bind_int(mut self, index: Int, value: Int) raises SqliteError:
         self.bind_int64(index, Int64(value))
 
     @inline(.always)
-    def bind_float64(mut self, index: Int, value: Float64) raises:
+    def bind_float64(mut self, index: Int, value: Float64) raises SqliteError:
         """Bind an IEEE-754 `Float64` to 1-based parameter `index`."""
         var rc = self._api[].bind_double(self._stmt, c_int(index), value)
         if rc != SQLITE_OK:
-            raise Error(
-                String(
-                    t"sqlite3_bind_double({index}) failed ({rc}):"
-                    t" {self._errmsg()}"
-                )
-            )
+            raise self._error(rc, "bind_double")
 
     @inline(.always)
-    def bind_bool(mut self, index: Int, value: Bool) raises:
+    def bind_bool(mut self, index: Int, value: Bool) raises SqliteError:
         self.bind_int64(index, Int64(1) if value else Int64(0))
 
     @inline(.always)
-    def bind_null(mut self, index: Int) raises:
+    def bind_null(mut self, index: Int) raises SqliteError:
         var rc = self._api[].bind_null(self._stmt, c_int(index))
         if rc != SQLITE_OK:
-            raise Error(
-                String(
-                    t"sqlite3_bind_null({index}) failed ({rc}):"
-                    t" {self._errmsg()}"
-                )
-            )
+            raise self._error(rc, "bind_null")
 
     @inline(.always)
     def bind_optional_int64(
         mut self, index: Int, value: Optional[Int64]
-    ) raises:
+    ) raises SqliteError:
         if case .Some(v) = value:
             self.bind_int64(index, v)
         else:
             self.bind_null(index)
 
     @inline(.always)
-    def bind_text(mut self, index: Int, bytes: Span[Byte, _]) raises:
+    def bind_text(
+        mut self, index: Int, bytes: Span[Byte, _]
+    ) raises SqliteError:
         """Bind UTF-8 bytes directly (`SQLITE_TRANSIENT` — SQLite copies safely).
         """
         var rc = self._api[].bind_text(
@@ -212,21 +194,18 @@ struct Statement[origin: ImmOrigin](Movable):
             SQLITE_TRANSIENT,
         )
         if rc != SQLITE_OK:
-            raise Error(
-                String(
-                    t"sqlite3_bind_text({index}) failed ({rc}):"
-                    t" {self._errmsg()}"
-                )
-            )
+            raise self._error(rc, "bind_text")
 
     @inline(.always)
-    def bind_text(mut self, index: Int, value: StringSpan) raises:
+    def bind_text(mut self, index: Int, value: StringSpan) raises SqliteError:
         """Bind a `StringSpan` to 1-based parameter `index` (`SQLITE_TRANSIENT`).
         """
         self.bind_text(index, value.as_bytes())
 
     @inline(.always)
-    def unsafe_bind_text_static(mut self, index: Int, value: StringSpan) raises:
+    def unsafe_bind_text_static(
+        mut self, index: Int, value: StringSpan
+    ) raises SqliteError:
         """Zero-copy bind using `SQLITE_STATIC`.
 
         Safety:
@@ -242,24 +221,21 @@ struct Statement[origin: ImmOrigin](Movable):
             SQLITE_STATIC,
         )
         if rc != SQLITE_OK:
-            raise Error(
-                String(
-                    t"sqlite3_bind_text_static({index}) failed ({rc}):"
-                    t" {self._errmsg()}"
-                )
-            )
+            raise self._error(rc, "bind_text_static")
 
     @inline(.always)
     def bind_optional_text(
         mut self, index: Int, value: Optional[String]
-    ) raises:
+    ) raises SqliteError:
         if case .Some(ref v) = value:
             self.bind_text(index, v.as_bytes())
         else:
             self.bind_null(index)
 
     @inline(.always)
-    def bind_blob(mut self, index: Int, bytes: Span[Byte, _]) raises:
+    def bind_blob(
+        mut self, index: Int, bytes: Span[Byte, _]
+    ) raises SqliteError:
         """Bind a raw binary BLOB (`SQLITE_TRANSIENT`)."""
         var rc = self._api[].bind_blob(
             self._stmt,
@@ -269,17 +245,12 @@ struct Statement[origin: ImmOrigin](Movable):
             SQLITE_TRANSIENT,
         )
         if rc != SQLITE_OK:
-            raise Error(
-                String(
-                    t"sqlite3_bind_blob({index}) failed ({rc}):"
-                    t" {self._errmsg()}"
-                )
-            )
+            raise self._error(rc, "bind_blob")
 
     @inline(.always)
     def unsafe_bind_blob_static(
         mut self, index: Int, bytes: Span[Byte, _]
-    ) raises:
+    ) raises SqliteError:
         """Zero-copy BLOB bind using `SQLITE_STATIC`.
 
         Safety:
@@ -294,17 +265,12 @@ struct Statement[origin: ImmOrigin](Movable):
             SQLITE_STATIC,
         )
         if rc != SQLITE_OK:
-            raise Error(
-                String(
-                    t"sqlite3_bind_blob_static({index}) failed ({rc}):"
-                    t" {self._errmsg()}"
-                )
-            )
+            raise self._error(rc, "bind_blob_static")
 
     # --- Generic & Variadic Compile-Time Parameter Binding ---
 
     @inline(.always)
-    def bind[T: AnyType](mut self, index: Int, ref val: T) raises:
+    def bind[T: AnyType](mut self, index: Int, ref val: T) raises SqliteError:
         """Bind any supported Mojo value to 1-based parameter `index` at compile time (zero boxing).
         """
         comptime r = reflect[T]
@@ -363,14 +329,16 @@ struct Statement[origin: ImmOrigin](Movable):
             )
 
     @inline(.always)
-    def bind_all[*Ts: AnyType](mut self, *args: *Ts) raises:
+    def bind_all[*Ts: AnyType](mut self, *args: *Ts) raises SqliteError:
         """Bind heterogeneous positional parameters `1..N` in a single unrolled call (zero boxing).
         """
         comptime for i in range(Ts.length):
             self.bind(i + 1, args[i])
 
     @inline(.always)
-    def bind_named[T: AnyType](mut self, name: StringSpan, ref val: T) raises:
+    def bind_named[
+        T: AnyType
+    ](mut self, name: StringSpan, ref val: T) raises SqliteError:
         """Bind `val` to a named SQL placeholder (`:name`, `@name`, or `$name`).
         """
         var idx = self.parameter_index(name)
@@ -379,7 +347,7 @@ struct Statement[origin: ImmOrigin](Movable):
     # --- Execution & Low-Level Column Access ---
 
     @inline(.always)
-    def step(mut self) raises -> Bool:
+    def step(mut self) raises SqliteError -> Bool:
         """Advance statement; returns True on `SQLITE_ROW`, False on `SQLITE_DONE`.
         """
         var rc = self._api[].step(self._stmt)
@@ -387,10 +355,10 @@ struct Statement[origin: ImmOrigin](Movable):
             return True
         if rc == SQLITE_DONE:
             return False
-        raise Error(String(t"sqlite3_step failed ({rc}): {self._errmsg()}"))
+        raise self._error(rc, "step")
 
     @inline(.always)
-    def run(mut self) raises:
+    def run(mut self) raises SqliteError:
         """Step a non-query statement (INSERT/UPDATE/DELETE) to completion."""
         _ = self.step()
 
@@ -481,7 +449,9 @@ struct Statement[origin: ImmOrigin](Movable):
 
     # --- High-Level Typed Query Extraction ---
 
-    def query_all[T: Copyable & Deinitable](mut self) raises -> List[T]:
+    def query_all[
+        T: Copyable & Deinitable
+    ](mut self) raises SqliteError -> List[T]:
         """Collect all rows into `List[T]` using zero-overhead positional struct decoding.
         """
         var out = List[T]()
@@ -494,7 +464,9 @@ struct Statement[origin: ImmOrigin](Movable):
                 )
         return out^
 
-    def query_all_by_name[T: Copyable & Deinitable](mut self) raises -> List[T]:
+    def query_all_by_name[
+        T: Copyable & Deinitable
+    ](mut self) raises SqliteError -> List[T]:
         """Collect all rows into `List[T]`, resolving column names ONCE per statement.
         """
         var out = List[T]()
@@ -508,7 +480,9 @@ struct Statement[origin: ImmOrigin](Movable):
             )
         return out^
 
-    def query_opt[T: Movable & Deinitable](mut self) raises -> Optional[T]:
+    def query_opt[
+        T: Movable & Deinitable
+    ](mut self) raises SqliteError -> Optional[T]:
         """Fetch the first row decoded as `T`, or `None` if no rows."""
         if not self.step():
             return None
@@ -517,9 +491,11 @@ struct Statement[origin: ImmOrigin](Movable):
         else:
             return _decode_struct_positional[T](self._api[], self._stmt)
 
-    def query_one[T: Movable & Deinitable](mut self) raises -> T:
+    def query_one[T: Movable & Deinitable](mut self) raises SqliteError -> T:
         """Fetch exactly one row decoded as `T`, raising if no row is returned.
         """
         guard case .Some(var val) = self.query_opt[T]() else:
-            raise Error("moqlite: query_one returned no rows.")
+            raise SqliteError.library(
+                "query_one", String("Query returned no rows.")
+            )
         return val^

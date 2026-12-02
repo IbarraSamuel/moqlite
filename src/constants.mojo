@@ -6,14 +6,36 @@ from std.ffi import c_int
 
 comptime SQLITE_OK: c_int = 0
 comptime SQLITE_ERROR: c_int = 1
+comptime SQLITE_PERM: c_int = 3
+comptime SQLITE_ABORT: c_int = 4
 comptime SQLITE_BUSY: c_int = 5
 comptime SQLITE_LOCKED: c_int = 6
+comptime SQLITE_NOMEM: c_int = 7
 comptime SQLITE_READONLY: c_int = 8
+comptime SQLITE_INTERRUPT: c_int = 9
+comptime SQLITE_CORRUPT: c_int = 11
+comptime SQLITE_FULL: c_int = 13
+comptime SQLITE_CANTOPEN: c_int = 14
 comptime SQLITE_CONSTRAINT: c_int = 19
 comptime SQLITE_MISMATCH: c_int = 20
 comptime SQLITE_MISUSE: c_int = 21
 comptime SQLITE_ROW: c_int = 100
 comptime SQLITE_DONE: c_int = 101
+
+# --- Extended Result Codes ---
+
+comptime SQLITE_BUSY_RECOVERY: c_int = SQLITE_BUSY | (1 << 8)
+comptime SQLITE_BUSY_SNAPSHOT: c_int = SQLITE_BUSY | (2 << 8)
+comptime SQLITE_READONLY_RECOVERY: c_int = SQLITE_READONLY | (1 << 8)
+comptime SQLITE_READONLY_CANTLOCK: c_int = SQLITE_READONLY | (2 << 8)
+comptime SQLITE_READONLY_DBMOVED: c_int = SQLITE_READONLY | (4 << 8)
+comptime SQLITE_CONSTRAINT_CHECK: c_int = SQLITE_CONSTRAINT | (1 << 8)
+comptime SQLITE_CONSTRAINT_FOREIGNKEY: c_int = SQLITE_CONSTRAINT | (3 << 8)
+comptime SQLITE_CONSTRAINT_NOTNULL: c_int = SQLITE_CONSTRAINT | (5 << 8)
+comptime SQLITE_CONSTRAINT_PRIMARYKEY: c_int = SQLITE_CONSTRAINT | (6 << 8)
+comptime SQLITE_CONSTRAINT_TRIGGER: c_int = SQLITE_CONSTRAINT | (7 << 8)
+comptime SQLITE_CONSTRAINT_UNIQUE: c_int = SQLITE_CONSTRAINT | (8 << 8)
+comptime SQLITE_CONSTRAINT_ROWID: c_int = SQLITE_CONSTRAINT | (10 << 8)
 
 # --- Fundamental Column Datatypes ---
 

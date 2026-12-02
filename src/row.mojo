@@ -9,7 +9,8 @@ from std.ffi import CStringSpan, c_int
 from std.memory import ImmPointer, MaybeUninit, Pointer, unsafe_memcpy
 
 from .attr import _field_column_name, _field_is_skipped, _write_skipped_default
-from .constants import ColumnType, SQLITE_NULL
+from .constants import ColumnType, SQLITE_MISMATCH, SQLITE_NULL
+from .error import SqliteError
 from .ffi import _SqliteApi
 
 
@@ -101,7 +102,7 @@ def _col_blob_bytes[
 
 def _decode_column[
     T: Movable & Deinitable
-](api: _SqliteApi, stmt: Int, col: Int) raises -> T:
+](api: _SqliteApi, stmt: Int, col: Int) raises SqliteError -> T:
     """Decode SQLite column `col` into Mojo type `T` at compile time."""
     comptime r = reflect[T]
     comptime bname = r.base_name()
@@ -125,11 +126,13 @@ def _decode_column[
         return rebind_var[T](some_val^)
 
     if _col_is_null(api, stmt, col):
-        raise Error(
+        raise SqliteError.library(
+            "decode",
             String(
                 t"Unexpected SQL NULL in column {col} for non-optional type"
                 t" '{r.name()}'."
-            )
+            ),
+            code=SQLITE_MISMATCH,
         )
 
     comptime if T == Int64:
@@ -181,7 +184,7 @@ def _decode_column[
 
 def _decode_struct_positional[
     T: Movable & Deinitable
-](api: _SqliteApi, stmt: Int) raises -> T:
+](api: _SqliteApi, stmt: Int) raises SqliteError -> T:
     """Zero-overhead positional struct decode: SQL column 0..N-1 -> non-skipped fields 0..N-1.
     """
     comptime r = reflect[T]
@@ -221,7 +224,9 @@ def _decode_struct_positional[
 
 def _resolve_struct_column_map[
     T: AnyType
-](api: _SqliteApi, stmt: Int) raises -> Array[Int, reflect[T].field_count()]:
+](api: _SqliteApi, stmt: Int) raises SqliteError -> Array[
+    Int, reflect[T].field_count()
+]:
     """Resolve column names ONCE per prepared statement into a stack `Array` of column indices.
     """
     comptime r = reflect[T]
@@ -252,11 +257,12 @@ def _resolve_struct_column_map[
                     found = c
                     break
             if found < 0:
-                raise Error(
+                raise SqliteError.library(
+                    "decode",
                     String(
-                        t"moqlite: SQL result missing column '{target_s}' for"
-                        t" struct '{r.name()}'."
-                    )
+                        t"SQL result missing column '{target_s}' for struct"
+                        t" '{r.name()}'."
+                    ),
                 )
             mapping[fi] = found
     return mapping^
@@ -268,7 +274,7 @@ def _decode_struct_mapped[
     api: _SqliteApi,
     stmt: Int,
     ref col_map: Array[Int, reflect[T].field_count()],
-) raises -> T:
+) raises SqliteError -> T:
     """Decode a row into struct `T` using a pre-resolved column index map (O(1) per field).
     """
     comptime r = reflect[T]
@@ -383,28 +389,33 @@ struct Row[origin: ImmOrigin](
     # --- Ergonomic typed accessors & struct reflection ---
 
     @inline(.always)
-    def get[T: Movable & Deinitable](self, col: Int) raises -> T:
+    def get[T: Movable & Deinitable](self, col: Int) raises SqliteError -> T:
         """Read column `col` as `T` (supports ints, floats, `Bool`, `String`, `List[Byte]`, `Optional[T]`).
         """
         return _decode_column[T](self._api[], self._stmt, col)
 
-    def get[T: Movable & Deinitable](self, name: StringSpan) raises -> T:
+    def get[
+        T: Movable & Deinitable
+    ](self, name: StringSpan) raises SqliteError -> T:
         """Read column by SQL name as `T`."""
         var n = self.column_count()
         for c in range(n):
             if self.column_name(c) == name:
                 return _decode_column[T](self._api[], self._stmt, c)
-        raise Error(
-            String(t"moqlite: column '{name}' not found in result row.")
+        raise SqliteError.library(
+            "row.get",
+            String(t"Column '{name}' not found in result row."),
         )
 
     @inline(.always)
-    def as_struct[T: Movable & Deinitable](self) raises -> T:
+    def as_struct[T: Movable & Deinitable](self) raises SqliteError -> T:
         """Decode this row positionally into struct `T` (zero runtime column-name lookup).
         """
         return _decode_struct_positional[T](self._api[], self._stmt)
 
-    def as_struct_by_name[T: Movable & Deinitable](self) raises -> T:
+    def as_struct_by_name[
+        T: Movable & Deinitable
+    ](self) raises SqliteError -> T:
         """Decode this row by SQL column name (respecting `sql_attr.column` & `sql_attr.skip`).
         """
         var col_map = _resolve_struct_column_map[T](self._api[], self._stmt)
