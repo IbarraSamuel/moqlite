@@ -4,9 +4,9 @@ from std.builtin.enum_like import EnumLike
 from std.builtin.rebind import downcast
 from std.builtin.tuple import __TupleLike
 from std.builtin.variadics import TypeList
-from std.collections import Array, List, Span
+from std.collections import Array, ImmSpan, List, Span
 from std.ffi import CStringSpan, c_int
-from std.memory import ImmPointer, Pointer, unsafe_memcpy
+from std.memory import ImmPointer, MutPointer, Pointer, unsafe_memcpy
 
 from .attr import _field_column_name, _field_is_skipped
 from .constants import (
@@ -26,6 +26,7 @@ from .row import (
     _col_blob_bytes,
     _col_bytes,
     _col_is_null,
+    _copy_blob,
     _decode_column,
     _decode_sql_value,
     _decode_struct_mapped,
@@ -41,11 +42,12 @@ struct _ZeroCopyStringGrabber(Writer):
     """Extracts a byte span from `StringSpan`/`StringLiteral` without heap allocation.
     """
 
-    var bytes: Span[Byte, ImmUntrackedOrigin]
+    var bytes: ImmSpan[Byte, ImmUntrackedOrigin]
 
     @inline(.always)
     def __init__(out self):
-        self.bytes = Span[Byte, ImmUntrackedOrigin](
+        # SAFETY: Zero-length span never dereferences the dangling pointer.
+        self.bytes = ImmSpan[Byte, ImmUntrackedOrigin](
             unsafe_ptr=ImmPointer[Byte, ImmUntrackedOrigin].unsafe_dangling(),
             length=0,
         )
@@ -53,18 +55,17 @@ struct _ZeroCopyStringGrabber(Writer):
     @inline(.always)
     def write_string(mut self, string: StringSpan):
         var b = string.as_bytes()
-        self.bytes = Span[Byte, ImmUntrackedOrigin](
+        # SAFETY: `self.bytes` is only consumed within the caller's `bind()`
+        # frame while the source string reference remains live.
+        self.bytes = ImmSpan[Byte, ImmUntrackedOrigin](
             unsafe_ptr=b.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin](),
             length=len(b),
         )
 
 
 struct RowIter[stmt_origin: MutOrigin, api_origin: ImmOrigin](
-    Copyable,
-    ImplicitlyCopyable,
     Iterable,
     Iterator,
-    Movable,
     TrivialRegisterPassable,
 ):
     """Streaming iterator yielding `Row` views from a `Statement`."""
@@ -74,17 +75,19 @@ struct RowIter[stmt_origin: MutOrigin, api_origin: ImmOrigin](
         iterable_mut: Bool, //, iterable_origin: Origin[mut=iterable_mut]
     ]: Iterator = Self
 
-    var _stmt: Pointer[Statement[Self.api_origin], Self.stmt_origin]
+    var _stmt: MutPointer[Statement[Self.api_origin], Self.stmt_origin]
 
     @inline(.always)
     def __init__(
         out self,
-        stmt: Pointer[Statement[Self.api_origin], Self.stmt_origin],
-    ):
+        stmt: MutPointer[Statement[Self.api_origin], Self.stmt_origin],
+    ) __accesses(none Self.stmt_origin, none Self.api_origin):
         self._stmt = stmt
 
     @inline(.always)
-    def __iter__(self) -> Self:
+    def __iter__(
+        self,
+    ) -> Self __accesses(none Self.stmt_origin, none Self.api_origin):
         return self
 
     @inline(.always)
@@ -97,18 +100,22 @@ struct RowIter[stmt_origin: MutOrigin, api_origin: ImmOrigin](
             raise StopIteration()
         if not has_row:
             raise StopIteration()
+        # SAFETY: `_api` outlives `stmt_origin`, so narrowing its origin to
+        # `ImmOrigin(Self.stmt_origin)` ties the `Row` view to the statement.
         return Row[ImmOrigin(Self.stmt_origin)](
             self._stmt[]._api.unsafe_origin_cast[ImmOrigin(Self.stmt_origin)](),
             self._stmt[]._stmt,
         )
 
     @inline(.always)
-    def error(self) -> Optional[SqliteError]:
+    def error(
+        self,
+    ) -> Optional[SqliteError] __accesses(imm Self.stmt_origin):
         """Return the `SqliteError` that terminated iteration, if any."""
         return self._stmt[].last_error()
 
     @inline(.always)
-    def check(self) raises SqliteError:
+    def check(self) raises SqliteError __accesses(imm Self.stmt_origin):
         """Raise the `SqliteError` captured during iteration, if any."""
         self._stmt[].check_error()
 
@@ -120,13 +127,13 @@ struct MappedRowReader[
 ](Movable):
     """Streaming by-name struct reader that resolves SQL column indices once."""
 
-    var _stmt: Pointer[Statement[Self.api_origin], Self.stmt_origin]
+    var _stmt: MutPointer[Statement[Self.api_origin], Self.stmt_origin]
     var _col_map: Optional[Array[Int, reflect[Self.T].field_count()]]
 
     def __init__(
         out self,
-        stmt: Pointer[Statement[Self.api_origin], Self.stmt_origin],
-    ):
+        stmt: MutPointer[Statement[Self.api_origin], Self.stmt_origin],
+    ) __accesses(none Self.stmt_origin, none Self.api_origin):
         self._stmt = stmt
         self._col_map = None
 
@@ -135,15 +142,22 @@ struct MappedRowReader[
         """
         if not self._stmt[].step():
             return None
-        if not Bool(self._col_map):
-            self._col_map = _resolve_struct_column_map[Self.T](
-                self._stmt[]._api[], self._stmt[]._stmt
+        if case .some(ref col_map) = self._col_map:
+            return _decode_struct_mapped[Self.T](
+                self._stmt[]._api[],
+                self._stmt[]._stmt,
+                col_map,
             )
-        return _decode_struct_mapped[Self.T](
+        var resolved = _resolve_struct_column_map[Self.T](
+            self._stmt[]._api[], self._stmt[]._stmt
+        )
+        var row_val = _decode_struct_mapped[Self.T](
             self._stmt[]._api[],
             self._stmt[]._stmt,
-            self._col_map.unsafe_value(),
+            resolved,
         )
+        self._col_map = resolved^
+        return row_val^
 
 
 struct Statement[origin: ImmOrigin](Movable):
@@ -153,11 +167,11 @@ struct Statement[origin: ImmOrigin](Movable):
     - **Ergonomic API**: `bind_all(a, b, c)`, `bind_named(":k", v)`, `rows()`,
       `query_all[T]()`, `query_all_by_name[T]()`, `query_one[T]()`, `query_opt[T]()`.
     - **Zero-overhead hot-loop API**: `prepare()` once, then `reset()`,
-      `bind_int64()` / `bind_text_static()` / `bind_blob_static()`, `step()`,
-      and `column_int64()` / `column_str()` / `column_bytes()`.
+      `bind_int64()` / `unsafe_bind_text_static()` / `unsafe_bind_blob_static()`,
+      `step()`, and `column_int64()` / `column_str()` / `column_bytes()`.
     """
 
-    var _api: Pointer[_SqliteApi, Self.origin]
+    var _api: ImmPointer[_SqliteApi, Self.origin]
     var _db: Int
     var _stmt: Int
     var _last_iter_error: Optional[SqliteError]
@@ -165,10 +179,10 @@ struct Statement[origin: ImmOrigin](Movable):
     @inline(.always)
     def __init__(
         out self,
-        api: Pointer[_SqliteApi, Self.origin],
+        api: ImmPointer[_SqliteApi, Self.origin],
         db: Int,
         stmt: Int,
-    ):
+    ) __accesses(none Self.origin):
         self._api = api
         self._db = db
         self._stmt = stmt
@@ -219,6 +233,8 @@ struct Statement[origin: ImmOrigin](Movable):
         """Return the SQL text with currently bound parameters expanded, or `None` on OOM.
         """
         if case .some(ptr) = self._api[].expanded_sql(self._stmt):
+            # SAFETY: `sqlite3_expanded_sql` returns a heap-allocated
+            # NUL-terminated UTF-8 string freed immediately via `sqlite3_free`.
             var s = String(
                 StringSpan[ImmUntrackedOrigin](
                     unsafe_from_utf8=CStringSpan[ImmUntrackedOrigin](
@@ -238,6 +254,7 @@ struct Statement[origin: ImmOrigin](Movable):
         var idx: Int
         if n < 128:
             var buf = Array[Byte, 128](uninitialized=True)
+            # SAFETY: `n < 128`, so `buf[0..n)` is copied and `buf[n]` is NUL-terminated.
             if n > 0:
                 unsafe_memcpy(
                     dest=buf.unsafe_ptr(), src=bytes.unsafe_ptr(), count=n
@@ -301,13 +318,14 @@ struct Statement[origin: ImmOrigin](Movable):
 
     @inline(.always)
     def bind_text(
-        mut self, index: Int, bytes: Span[Byte, _]
+        mut self, index: Int, bytes: ImmSpan[Byte, _]
     ) raises SqliteError:
         """Bind UTF-8 bytes directly (`SQLITE_TRANSIENT` — SQLite copies safely).
         """
         var n = len(bytes)
         if n == 0:
             var empty: StaticString = ""
+            # SAFETY: Passing length 0 with a valid static empty string pointer.
             var rc = self._api[].bind_text(
                 self._stmt,
                 c_int(index),
@@ -324,6 +342,8 @@ struct Statement[origin: ImmOrigin](Movable):
                 String("Text value exceeds SQLite 32-bit bind length limit."),
                 code=SQLITE_TOOBIG,
             )
+        # SAFETY: `bytes` points to `n` readable bytes and `SQLITE_TRANSIENT`
+        # instructs SQLite to make its own copy before returning.
         var rc = self._api[].bind_text(
             self._stmt,
             c_int(index),
@@ -354,6 +374,7 @@ struct Statement[origin: ImmOrigin](Movable):
         var n = len(bytes)
         if n == 0:
             var empty: StaticString = ""
+            # SAFETY: Passing length 0 with a valid static empty string pointer.
             var rc = self._api[].bind_text(
                 self._stmt,
                 c_int(index),
@@ -370,6 +391,7 @@ struct Statement[origin: ImmOrigin](Movable):
                 String("Text value exceeds SQLite 32-bit bind length limit."),
                 code=SQLITE_TOOBIG,
             )
+        # SAFETY: Caller guarantees `value`'s storage outlives `step()`/`run()`.
         var rc = self._api[].bind_text(
             self._stmt,
             c_int(index),
@@ -391,12 +413,13 @@ struct Statement[origin: ImmOrigin](Movable):
 
     @inline(.always)
     def bind_blob(
-        mut self, index: Int, bytes: Span[Byte, _]
+        mut self, index: Int, bytes: ImmSpan[Byte, _]
     ) raises SqliteError:
         """Bind a raw binary BLOB (`SQLITE_TRANSIENT`)."""
         var n = len(bytes)
         if n == 0:
             var empty: StaticString = ""
+            # SAFETY: Passing length 0 with a valid static pointer.
             var rc = self._api[].bind_blob(
                 self._stmt,
                 c_int(index),
@@ -413,6 +436,8 @@ struct Statement[origin: ImmOrigin](Movable):
                 String("BLOB value exceeds SQLite 32-bit bind length limit."),
                 code=SQLITE_TOOBIG,
             )
+        # SAFETY: `bytes` points to `n` readable bytes and `SQLITE_TRANSIENT`
+        # instructs SQLite to make its own copy before returning.
         var rc = self._api[].bind_blob(
             self._stmt,
             c_int(index),
@@ -425,7 +450,7 @@ struct Statement[origin: ImmOrigin](Movable):
 
     @inline(.always)
     def unsafe_bind_blob_static(
-        mut self, index: Int, bytes: Span[Byte, _]
+        mut self, index: Int, bytes: ImmSpan[Byte, _]
     ) raises SqliteError:
         """Zero-copy BLOB bind using `SQLITE_STATIC`.
 
@@ -436,6 +461,7 @@ struct Statement[origin: ImmOrigin](Movable):
         var n = len(bytes)
         if n == 0:
             var empty: StaticString = ""
+            # SAFETY: Passing length 0 with a valid static pointer.
             var rc = self._api[].bind_blob(
                 self._stmt,
                 c_int(index),
@@ -452,6 +478,7 @@ struct Statement[origin: ImmOrigin](Movable):
                 String("BLOB value exceeds SQLite 32-bit bind length limit."),
                 code=SQLITE_TOOBIG,
             )
+        # SAFETY: Caller guarantees `bytes`'s storage outlives `step()`/`run()`.
         var rc = self._api[].bind_blob(
             self._stmt,
             c_int(index),
@@ -471,94 +498,102 @@ struct Statement[origin: ImmOrigin](Movable):
         comptime r = reflect[T]
         comptime bname = r.base_name()
 
-        comptime if T == Int64:
-            self.bind_int64(index, rebind[Int64](val))
-        elif T == Int:
-            self.bind_int64(index, Int64(rebind[Int](val)))
-        elif T == Int32:
-            self.bind_int64(index, Int64(rebind[Int32](val)))
-        elif T == Int16:
-            self.bind_int64(index, Int64(rebind[Int16](val)))
-        elif T == Int8:
-            self.bind_int64(index, Int64(rebind[Int8](val)))
-        elif T == UInt:
-            self.bind_int64(index, Int64(rebind[UInt](val)))
-        elif T == UInt64:
-            self.bind_int64(index, Int64(rebind[UInt64](val)))
-        elif T == UInt32:
-            self.bind_int64(index, Int64(rebind[UInt32](val)))
-        elif T == UInt16:
-            self.bind_int64(index, Int64(rebind[UInt16](val)))
-        elif T == UInt8:
-            self.bind_int64(index, Int64(rebind[UInt8](val)))
-        elif T == Bool:
-            self.bind_bool(index, rebind[Bool](val))
-        elif T == Float64:
-            self.bind_float64(index, rebind[Float64](val))
-        elif T == Float32:
-            self.bind_float64(index, Float64(rebind[Float32](val)))
-        elif T == String:
-            self.bind_text(index, rebind[String](val).as_bytes())
-        elif T == StaticString:
-            self.unsafe_bind_text_static(index, rebind[StaticString](val))
-        elif bname == "StringLiteral":
-            comptime assert conforms_to(T, Writable)
-            var grab = _ZeroCopyStringGrabber()
-            rebind[downcast[T, Writable]](val).write_to(grab)
-            self.unsafe_bind_text_static(
-                index, StringSpan(unsafe_from_utf8=grab.bytes)
-            )
-        elif bname == "StringSpan":
-            comptime assert conforms_to(T, Writable)
-            var grab = _ZeroCopyStringGrabber()
-            rebind[downcast[T, Writable]](val).write_to(grab)
-            self.bind_text(index, grab.bytes)
-        elif T == List[Byte]:
-            self.bind_blob(index, Span(rebind[List[Byte]](val)))
-        elif bname == "Span":
-            comptime assert r.field_count() > 0
-            comptime FT0 = r.field_types()[0]
-            comptime assert Bool(
-                reflect[FT0].name().find("SIMD[DType.uint8, 1]")
-            ), String(
-                t"moqlite: only Span[Byte] is supported for BLOB binding, got"
-                t" '{r.name()}'"
-            )
-            var sp = Pointer(to=val).unsafe_bitcast[
-                Span[Byte, ImmUntrackedOrigin]
-            ]()[]
-            self.bind_blob(index, sp)
-        elif T == Null or T == NoneType:
-            self.bind_null(index)
-        elif T == SqlValue:
-            ref sv = rebind[SqlValue](val)
-            match sv:
-                case .null():
-                    self.bind_null(index)
-                case .integer(v):
-                    self.bind_int64(index, v)
-                case .float(v):
-                    self.bind_float64(index, v)
-                case .text(ref s):
-                    self.bind_text(index, s.as_bytes())
-                case .blob(ref b):
-                    self.bind_blob(index, Span(b))
-        elif bname == "Optional":
-            comptime assert conforms_to(T, Boolable & EnumLike)
-            ref opt = rebind[downcast[T, Boolable & EnumLike]](val)
-            if not Bool(opt):
+        comptime match T:
+            case == Int64:
+                self.bind_int64(index, rebind[Int64](val))
+            case == Int:
+                self.bind_int64(index, Int64(rebind[Int](val)))
+            case == Int32:
+                self.bind_int64(index, Int64(rebind[Int32](val)))
+            case == Int16:
+                self.bind_int64(index, Int64(rebind[Int16](val)))
+            case == Int8:
+                self.bind_int64(index, Int64(rebind[Int8](val)))
+            case == UInt:
+                self.bind_int64(index, Int64(rebind[UInt](val)))
+            case == UInt64:
+                self.bind_int64(index, Int64(rebind[UInt64](val)))
+            case == UInt32:
+                self.bind_int64(index, Int64(rebind[UInt32](val)))
+            case == UInt16:
+                self.bind_int64(index, Int64(rebind[UInt16](val)))
+            case == UInt8:
+                self.bind_int64(index, Int64(rebind[UInt8](val)))
+            case == Bool:
+                self.bind_bool(index, rebind[Bool](val))
+            case == Float64:
+                self.bind_float64(index, rebind[Float64](val))
+            case == Float32:
+                self.bind_float64(index, Float64(rebind[Float32](val)))
+            case == String:
+                self.bind_text(index, rebind[String](val).as_bytes())
+            case == StaticString:
+                # SAFETY: `StaticString` points to immortal static storage.
+                self.unsafe_bind_text_static(index, rebind[StaticString](val))
+            case == List[Byte]:
+                self.bind_blob(index, Span(rebind[List[Byte]](val)))
+            case == Null | == NoneType:
                 self.bind_null(index)
-            else:
-                ref pt = opt._unsafe_get_enum_payload[1]()
-                comptime assert conforms_to(type_of(pt), __TupleLike)
-                self.bind(index, pt[0])
-        elif conforms_to(T, ToSql):
-            var sv = rebind[downcast[T, ToSql]](val).to_sql()
-            self.bind(index, sv)
-        else:
-            comptime assert False, String(
-                t"moqlite: cannot bind unsupported type '{r.name()}'"
-            )
+            case == SqlValue:
+                ref sv = rebind[SqlValue](val)
+                match sv:
+                    case .null():
+                        self.bind_null(index)
+                    case .integer(v):
+                        self.bind_int64(index, v)
+                    case .float(v):
+                        self.bind_float64(index, v)
+                    case .text(ref s):
+                        self.bind_text(index, s.as_bytes())
+                    case .blob(ref b):
+                        self.bind_blob(index, Span(b))
+            case _:
+                comptime if bname == "StringLiteral":
+                    comptime assert conforms_to(T, Writable)
+                    var grab = _ZeroCopyStringGrabber()
+                    rebind[downcast[T, Writable]](val).write_to(grab)
+                    # SAFETY: `StringLiteral` points to immortal static UTF-8 storage.
+                    self.unsafe_bind_text_static(
+                        index, StringSpan(unsafe_from_utf8=grab.bytes)
+                    )
+                elif bname == "StringSpan":
+                    comptime assert conforms_to(T, Writable)
+                    var grab = _ZeroCopyStringGrabber()
+                    rebind[downcast[T, Writable]](val).write_to(grab)
+                    self.bind_text(index, grab.bytes)
+                elif bname == "Span":
+                    comptime assert r.field_count() > 0
+                    comptime FieldT0 = r.field_types()[0]
+                    comptime assert (
+                        "SIMD[DType.uint8, 1]" in reflect[FieldT0].name()
+                    ), (
+                        t"moqlite: only Span[Byte] is supported for BLOB"
+                        t" binding, got '{r.name()}'"
+                    )
+                    # SAFETY: `T` is verified above to be `Span[Byte, ...]`,
+                    # which has identical layout to `ImmSpan[Byte, ImmUntrackedOrigin]`,
+                    # and `bind_blob` copies the bytes before returning.
+                    var sp = Pointer(to=val).unsafe_bitcast[
+                        ImmSpan[Byte, ImmUntrackedOrigin]
+                    ]()[]
+                    self.bind_blob(index, sp)
+                elif bname == "Optional":
+                    comptime assert conforms_to(T, Boolable & EnumLike)
+                    ref opt = rebind[downcast[T, Boolable & EnumLike]](val)
+                    if not Bool(opt):
+                        self.bind_null(index)
+                    else:
+                        # SAFETY: `Bool(opt)` is `True`, so discriminant 1 (`some`) is active.
+                        ref pt = opt._unsafe_get_enum_payload[1]()
+                        comptime assert conforms_to(type_of(pt), __TupleLike)
+                        self.bind(index, pt[0])
+                elif conforms_to(T, ToSql):
+                    var sv = rebind[downcast[T, ToSql]](val).to_sql()
+                    self.bind(index, sv)
+                else:
+                    comptime assert (
+                        False
+                    ), t"moqlite: cannot bind unsupported type '{r.name()}'"
 
     @inline(.always)
     def bind_all[*Ts: AnyType](mut self, *args: *Ts) raises SqliteError:
@@ -576,6 +611,7 @@ struct Statement[origin: ImmOrigin](Movable):
         if n + 1 < 128:
             var buf = Array[Byte, 128](uninitialized=True)
             buf[0] = prefix.as_bytes()[0]
+            # SAFETY: `n + 1 < 128`, so `buf[1..n+1)` fits and `buf[n+1]` is NUL-terminated.
             if n > 0:
                 unsafe_memcpy(
                     dest=buf.unsafe_ptr().unsafe_offset(1),
@@ -601,9 +637,9 @@ struct Statement[origin: ImmOrigin](Movable):
         Int, reflect[T].field_count()
     ]:
         comptime r = reflect[T]
-        comptime assert r.is_struct(), String(
-            t"moqlite: expected struct type for bind_struct, got '{r.name()}'"
-        )
+        comptime assert (
+            r.is_struct()
+        ), t"moqlite: expected struct type for bind_struct, got '{r.name()}'"
         comptime nfields = r.field_count()
         var mapping = Array[Int, nfields](fill=0)
         comptime for fi in range(nfields):
@@ -657,7 +693,7 @@ struct Statement[origin: ImmOrigin](Movable):
     def execute_many_structs[
         T: AnyType
     ](
-        mut self, items: Span[T, _], *, strict: Bool = False
+        mut self, items: ImmSpan[T, _], *, strict: Bool = False
     ) raises SqliteError -> Int64:
         """Execute this statement once per struct in `items`, resolving parameter names ONCE.
         """
@@ -688,11 +724,13 @@ struct Statement[origin: ImmOrigin](Movable):
         """Advance statement; returns True on `SQLITE_ROW`, False on `SQLITE_DONE`.
         """
         var rc = self._api[].step(self._stmt)
-        if rc == SQLITE_ROW:
-            return True
-        if rc == SQLITE_DONE:
-            return False
-        raise self._error(rc, "step")
+        match rc:
+            case == SQLITE_ROW:
+                return True
+            case == SQLITE_DONE:
+                return False
+            case _:
+                raise self._error(rc, "step")
 
     @inline(.always)
     def run(mut self) raises SqliteError:
@@ -702,8 +740,10 @@ struct Statement[origin: ImmOrigin](Movable):
             pass
 
     @inline(.always)
-    def row(self) -> Row[origin_of(self)]:
+    def row(self) -> Row[origin_of(self)] __accesses(none Self.origin):
         """Return a zero-cost `Row` view tied to this statement's lifetime."""
+        # SAFETY: `self._api` outlives `self`, so narrowing to `origin_of(self)`
+        # ties the `Row` view to this statement's borrow.
         return Row[origin_of(self)](
             self._api.unsafe_origin_cast[origin_of(self)](), self._stmt
         )
@@ -718,6 +758,8 @@ struct Statement[origin: ImmOrigin](Movable):
         """
         if not self.step():
             return None
+        # SAFETY: `self._api` outlives `self`, so narrowing to
+        # `ImmOrigin(origin_of(self))` ties the `Row` view to this statement.
         return Row[ImmOrigin(origin_of(self))](
             self._api.unsafe_origin_cast[ImmOrigin(origin_of(self))](),
             self._stmt,
@@ -759,13 +801,15 @@ struct Statement[origin: ImmOrigin](Movable):
         return RowIter[origin_of(self), Self.origin](Pointer(to=self))
 
     @inline(.always)
-    def last_error(self) -> Optional[SqliteError]:
+    def last_error(
+        self,
+    ) -> Optional[SqliteError] __accesses(none Self.origin):
         """Return the `SqliteError` captured by the most recent `rows()` iteration, if any.
         """
         return self._last_iter_error
 
     @inline(.always)
-    def check_error(self) raises SqliteError:
+    def check_error(self) raises SqliteError __accesses(none Self.origin):
         """Raise any `SqliteError` captured during the most recent `rows()` iteration.
         """
         if case .some(err) = self._last_iter_error:
@@ -779,6 +823,8 @@ struct Statement[origin: ImmOrigin](Movable):
     def column_name(self, col: Int) -> StringSpan[origin_of(self)]:
         """Borrow the SQL name of result column `col` zero-copy."""
         if case .some(p) = self._api[].column_name(self._stmt, c_int(col)):
+            # SAFETY: `sqlite3_column_name` returns a NUL-terminated UTF-8
+            # string valid until the statement is finalized.
             return StringSpan[origin_of(self)](
                 unsafe_from_utf8=CStringSpan[origin_of(self)](
                     unsafe_from_ptr=p.unsafe_origin_cast[origin_of(self)]()
@@ -827,7 +873,7 @@ struct Statement[origin: ImmOrigin](Movable):
         return self.column_int64(col) != 0
 
     @inline(.always)
-    def column_bytes(self, col: Int) -> Span[Byte, origin_of(self)]:
+    def column_bytes(self, col: Int) -> ImmSpan[Byte, origin_of(self)]:
         """Borrow column UTF-8 bytes zero-copy until next `step()`/`reset()`/`__deinit__`.
         """
         return _col_bytes[origin_of(self)](self._api[], self._stmt, col)
@@ -836,6 +882,7 @@ struct Statement[origin: ImmOrigin](Movable):
     def column_str(self, col: Int) -> StringSpan[origin_of(self)]:
         """Borrow column text zero-copy as `StringSpan` until next `step()`/`reset()`.
         """
+        # SAFETY: `column_bytes` returns valid UTF-8 from `sqlite3_column_text`.
         return StringSpan[origin_of(self)](
             unsafe_from_utf8=self.column_bytes(col)
         )
@@ -845,6 +892,7 @@ struct Statement[origin: ImmOrigin](Movable):
         var b = self.column_bytes(col)
         if len(b) == 0:
             return String("")
+        # SAFETY: `column_bytes` returns valid UTF-8 from `sqlite3_column_text`.
         return String(StringSpan(unsafe_from_utf8=b))
 
     @inline(.always)
@@ -854,18 +902,12 @@ struct Statement[origin: ImmOrigin](Movable):
         return self.column_text(col)
 
     @inline(.always)
-    def column_blob_bytes(self, col: Int) -> Span[Byte, origin_of(self)]:
+    def column_blob_bytes(self, col: Int) -> ImmSpan[Byte, origin_of(self)]:
         """Borrow BLOB column bytes zero-copy until next `step()`/`reset()`."""
         return _col_blob_bytes[origin_of(self)](self._api[], self._stmt, col)
 
     def column_blob(self, col: Int) -> List[Byte]:
-        var b = self.column_blob_bytes(col)
-        var n = len(b)
-        var out = List[Byte](capacity=n)
-        if n > 0:
-            out.resize(unsafe_uninit_length=n)
-            unsafe_memcpy(dest=out.unsafe_ptr(), src=b.unsafe_ptr(), count=n)
-        return out^
+        return _copy_blob(self.column_blob_bytes(col))
 
     @inline(.always)
     def column_value(self, col: Int) -> SqlValue:
@@ -875,7 +917,7 @@ struct Statement[origin: ImmOrigin](Movable):
     # --- High-Level Typed Query Extraction ---
 
     def query_all[
-        T: Copyable & Deinitable
+        T: Movable & Deinitable
     ](mut self) raises SqliteError -> List[T]:
         """Collect all rows into `List[T]` using zero-overhead positional decoding (scalar, `Tuple`, or struct).
         """
@@ -892,7 +934,7 @@ struct Statement[origin: ImmOrigin](Movable):
         return out^
 
     def query_all_by_name[
-        T: Copyable & Deinitable
+        T: Movable & Deinitable
     ](mut self) raises SqliteError -> List[T]:
         """Collect all rows into `List[T]`, resolving column names ONCE per statement.
         """

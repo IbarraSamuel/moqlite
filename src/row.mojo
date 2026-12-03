@@ -4,7 +4,7 @@ from std.builtin.enum_like import EnumLike
 from std.builtin.rebind import downcast
 from std.builtin.tuple import __TupleLike
 from std.builtin.variadics import TypeList
-from std.collections import Array, List, Span
+from std.collections import Array, ImmSpan, List
 from std.ffi import CStringSpan, c_int
 from std.memory import ImmPointer, MaybeUninit, Pointer, unsafe_memcpy
 
@@ -43,12 +43,14 @@ def _destroy_partial_row_struct[
     comptime r = reflect[T]
     comptime ftypes = r.field_types()
     comptime nfields = r.field_count()
+    # SAFETY: `storage` holds initialized fields `[0, initialized_fields)`.
     var ptr = storage.unsafe_ptr()
     comptime for fi in reversed(range(nfields)):
-        comptime FT = ftypes[fi]
-        comptime assert conforms_to(FT, Deinitable)
+        comptime FieldT = ftypes[fi]
+        comptime assert conforms_to(FieldT, Deinitable)
         if initialized_fields > fi:
             ref f = r.field_ref[fi](ptr[])
+            # SAFETY: Field `fi` was initialized before the error occurred.
             Pointer(to=f).unsafe_deinit_pointee()
 
 
@@ -58,26 +60,43 @@ def _col_is_null(api: _SqliteApi, stmt: Int, col: Int) -> Bool:
 
 
 @inline(.always)
+def _copy_blob(bytes: ImmSpan[Byte, _]) -> List[Byte]:
+    var n = len(bytes)
+    if n == 0:
+        return List[Byte]()
+    # SAFETY: Every byte in `[0, n)` is initialized by `unsafe_memcpy` before
+    # `out` is returned.
+    var out = List[Byte](unsafe_uninit_length=n)
+    unsafe_memcpy(dest=out.unsafe_ptr(), src=bytes.unsafe_ptr(), count=n)
+    return out^
+
+
+@inline(.always)
 def _col_bytes[
     origin: ImmOrigin
-](api: _SqliteApi, stmt: Int, col: Int) -> Span[Byte, origin]:
+](api: _SqliteApi, stmt: Int, col: Int) -> ImmSpan[Byte, origin]:
     if _col_is_null(api, stmt, col):
-        return Span[Byte, origin](
+        # SAFETY: Zero-length span never dereferences the dangling pointer.
+        return ImmSpan[Byte, origin](
             unsafe_ptr=ImmPointer[Byte, origin].unsafe_dangling(),
             length=0,
         )
     guard case .some(ptr) = api.column_text(stmt, c_int(col)) else:
-        return Span[Byte, origin](
+        # SAFETY: Zero-length span never dereferences the dangling pointer.
+        return ImmSpan[Byte, origin](
             unsafe_ptr=ImmPointer[Byte, origin].unsafe_dangling(),
             length=0,
         )
     var n = Int(api.column_bytes(stmt, c_int(col)))
     if n <= 0:
-        return Span[Byte, origin](
+        # SAFETY: Zero-length span never dereferences the dangling pointer.
+        return ImmSpan[Byte, origin](
             unsafe_ptr=ImmPointer[Byte, origin].unsafe_dangling(),
             length=0,
         )
-    return Span[Byte, origin](
+    # SAFETY: `sqlite3_column_text` returns `n` valid UTF-8 bytes tied to the
+    # statement's current row borrow (`origin`).
+    return ImmSpan[Byte, origin](
         unsafe_ptr=ptr.unsafe_origin_cast[origin](), length=n
     )
 
@@ -85,24 +104,29 @@ def _col_bytes[
 @inline(.always)
 def _col_blob_bytes[
     origin: ImmOrigin
-](api: _SqliteApi, stmt: Int, col: Int) -> Span[Byte, origin]:
+](api: _SqliteApi, stmt: Int, col: Int) -> ImmSpan[Byte, origin]:
     if _col_is_null(api, stmt, col):
-        return Span[Byte, origin](
+        # SAFETY: Zero-length span never dereferences the dangling pointer.
+        return ImmSpan[Byte, origin](
             unsafe_ptr=ImmPointer[Byte, origin].unsafe_dangling(),
             length=0,
         )
     guard case .some(ptr) = api.column_blob(stmt, c_int(col)) else:
-        return Span[Byte, origin](
+        # SAFETY: Zero-length span never dereferences the dangling pointer.
+        return ImmSpan[Byte, origin](
             unsafe_ptr=ImmPointer[Byte, origin].unsafe_dangling(),
             length=0,
         )
     var n = Int(api.column_bytes(stmt, c_int(col)))
     if n <= 0:
-        return Span[Byte, origin](
+        # SAFETY: Zero-length span never dereferences the dangling pointer.
+        return ImmSpan[Byte, origin](
             unsafe_ptr=ImmPointer[Byte, origin].unsafe_dangling(),
             length=0,
         )
-    return Span[Byte, origin](
+    # SAFETY: `sqlite3_column_blob` returns `n` valid bytes tied to the
+    # statement's current row borrow (`origin`).
+    return ImmSpan[Byte, origin](
         unsafe_ptr=ptr.unsafe_origin_cast[origin](), length=n
     )
 
@@ -120,17 +144,11 @@ def _decode_sql_value(api: _SqliteApi, stmt: Int, col: Int) -> SqlValue:
             var b = _col_bytes[ImmUntrackedOrigin](api, stmt, col)
             if len(b) == 0:
                 return SqlValue.text(String(""))
+            # SAFETY: `sqlite3_column_text` returns valid UTF-8 bytes.
             return SqlValue.text(String(StringSpan(unsafe_from_utf8=b)))
         case .blob:
             var b = _col_blob_bytes[ImmUntrackedOrigin](api, stmt, col)
-            var n = len(b)
-            var out = List[Byte](capacity=n)
-            if n > 0:
-                out.resize(unsafe_uninit_length=n)
-                unsafe_memcpy(
-                    dest=out.unsafe_ptr(), src=b.unsafe_ptr(), count=n
-                )
-            return SqlValue.blob(out^)
+            return SqlValue.blob(_copy_blob(b))
         case .null:
             return SqlValue.null()
 
@@ -174,55 +192,54 @@ def _decode_column[
             code=SQLITE_MISMATCH,
         )
 
-    comptime if T == Int64:
-        return rebind_var[T](api.column_int64(stmt, c_int(col)))
-    elif T == Int:
-        return rebind_var[T](Int(api.column_int64(stmt, c_int(col))))
-    elif T == Int32:
-        return rebind_var[T](Int32(api.column_int64(stmt, c_int(col))))
-    elif T == Int16:
-        return rebind_var[T](Int16(api.column_int64(stmt, c_int(col))))
-    elif T == Int8:
-        return rebind_var[T](Int8(api.column_int64(stmt, c_int(col))))
-    elif T == UInt:
-        return rebind_var[T](UInt(api.column_int64(stmt, c_int(col))))
-    elif T == UInt64:
-        return rebind_var[T](UInt64(api.column_int64(stmt, c_int(col))))
-    elif T == UInt32:
-        return rebind_var[T](UInt32(api.column_int64(stmt, c_int(col))))
-    elif T == UInt16:
-        return rebind_var[T](UInt16(api.column_int64(stmt, c_int(col))))
-    elif T == UInt8:
-        return rebind_var[T](UInt8(api.column_int64(stmt, c_int(col))))
-    elif T == Bool:
-        return rebind_var[T](api.column_int64(stmt, c_int(col)) != 0)
-    elif T == Float64:
-        return rebind_var[T](api.column_double(stmt, c_int(col)))
-    elif T == Float32:
-        return rebind_var[T](Float32(api.column_double(stmt, c_int(col))))
-    elif T == String:
-        var b = _col_bytes[ImmUntrackedOrigin](api, stmt, col)
-        if len(b) == 0:
-            var empty = String("")
-            return rebind_var[T](empty^)
-        var s = String(StringSpan(unsafe_from_utf8=b))
-        return rebind_var[T](s^)
-    elif T == List[Byte]:
-        var b = _col_blob_bytes[ImmUntrackedOrigin](api, stmt, col)
-        var n = len(b)
-        var out = List[Byte](capacity=n)
-        if n > 0:
-            out.resize(unsafe_uninit_length=n)
-            unsafe_memcpy(dest=out.unsafe_ptr(), src=b.unsafe_ptr(), count=n)
-        return rebind_var[T](out^)
-    elif conforms_to(T, FromSql):
-        comptime FromT = downcast[T, FromSql]
-        var sv = _decode_sql_value(api, stmt, col)
-        return rebind_var[T](FromT.from_sql(sv))
-    else:
-        comptime assert False, String(
-            t"moqlite: unsupported column target type '{r.name()}'"
-        )
+    comptime match T:
+        case == Int64:
+            return rebind_var[T](api.column_int64(stmt, c_int(col)))
+        case == Int:
+            return rebind_var[T](Int(api.column_int64(stmt, c_int(col))))
+        case == Int32:
+            return rebind_var[T](Int32(api.column_int64(stmt, c_int(col))))
+        case == Int16:
+            return rebind_var[T](Int16(api.column_int64(stmt, c_int(col))))
+        case == Int8:
+            return rebind_var[T](Int8(api.column_int64(stmt, c_int(col))))
+        case == UInt:
+            return rebind_var[T](UInt(api.column_int64(stmt, c_int(col))))
+        case == UInt64:
+            return rebind_var[T](UInt64(api.column_int64(stmt, c_int(col))))
+        case == UInt32:
+            return rebind_var[T](UInt32(api.column_int64(stmt, c_int(col))))
+        case == UInt16:
+            return rebind_var[T](UInt16(api.column_int64(stmt, c_int(col))))
+        case == UInt8:
+            return rebind_var[T](UInt8(api.column_int64(stmt, c_int(col))))
+        case == Bool:
+            return rebind_var[T](api.column_int64(stmt, c_int(col)) != 0)
+        case == Float64:
+            return rebind_var[T](api.column_double(stmt, c_int(col)))
+        case == Float32:
+            return rebind_var[T](Float32(api.column_double(stmt, c_int(col))))
+        case == String:
+            var b = _col_bytes[ImmUntrackedOrigin](api, stmt, col)
+            if len(b) == 0:
+                var empty = String("")
+                return rebind_var[T](empty^)
+            # SAFETY: `sqlite3_column_text` returns valid UTF-8 bytes.
+            var s = String(StringSpan(unsafe_from_utf8=b))
+            return rebind_var[T](s^)
+        case == List[Byte]:
+            var b = _col_blob_bytes[ImmUntrackedOrigin](api, stmt, col)
+            var out = _copy_blob(b)
+            return rebind_var[T](out^)
+        case _:
+            comptime if conforms_to(T, FromSql):
+                comptime FromT = downcast[T, FromSql]
+                var sv = _decode_sql_value(api, stmt, col)
+                return rebind_var[T](FromT.from_sql(sv))
+            else:
+                comptime assert (
+                    False
+                ), t"moqlite: unsupported column target type '{r.name()}'"
 
 
 def _destroy_partial_tuple[
@@ -231,12 +248,14 @@ def _destroy_partial_tuple[
     comptime assert conforms_to(T, __TupleLike)
     comptime TupT = downcast[T, __TupleLike]
     comptime ET = TypeList[Trait=AnyType, TupT.__element_types]()
+    # SAFETY: `storage` holds initialized elements `[0, initialized_elems)`.
     var ptr = storage.unsafe_ptr()
     comptime for ei in reversed(range(ET.length)):
         comptime ElemT = ET[ei]
         comptime assert conforms_to(ElemT, Deinitable)
         if initialized_elems > ei:
             ref elem = rebind[TupT](ptr[]).__getitem_param__[ei]()
+            # SAFETY: Element `ei` was initialized before the error occurred.
             Pointer(to=elem).unsafe_deinit_pointee()
 
 
@@ -262,6 +281,8 @@ def _decode_tuple[
         )
 
     var storage = MaybeUninit[T]()
+    # SAFETY: Each tuple element is initialized in order before `unsafe_assume_init`,
+    # and any error path destroys `[0, init_count)` before forgetting `storage`.
     var ptr = storage.unsafe_ptr()
     var init_count = 0
 
@@ -297,9 +318,9 @@ def _decode_struct_positional[
     """Zero-overhead positional struct decode: SQL column 0..N-1 -> non-skipped fields 0..N-1.
     """
     comptime r = reflect[T]
-    comptime assert r.is_struct(), String(
-        t"moqlite: expected struct type, got '{r.name()}'"
-    )
+    comptime assert (
+        r.is_struct()
+    ), t"moqlite: expected struct type, got '{r.name()}'"
     comptime nfields = r.field_count()
     comptime expected_cols = _non_skipped_field_count[T]()
     comptime ftypes = r.field_types()
@@ -316,22 +337,24 @@ def _decode_struct_positional[
         )
 
     var storage = MaybeUninit[T]()
+    # SAFETY: Each field is initialized in order before `unsafe_assume_init`,
+    # and any error path destroys `[0, init_count)` before forgetting `storage`.
     var struct_ptr = storage.unsafe_ptr()
     var init_count = 0
     var col = 0
 
     try:
         comptime for fi in range(nfields):
-            comptime FT = ftypes[fi]
-            comptime assert conforms_to(FT, Movable & Deinitable)
-            comptime FT_MD = downcast[FT, Movable & Deinitable]
+            comptime FieldT = ftypes[fi]
+            comptime assert conforms_to(FieldT, Movable & Deinitable)
+            comptime FieldMD = downcast[FieldT, Movable & Deinitable]
             ref field_ref = r.field_ref[fi](struct_ptr[])
-            var fptr = Pointer(to=field_ref).unsafe_bitcast[FT_MD]()
+            var fptr = Pointer(to=field_ref).unsafe_bitcast[FieldMD]()
 
             comptime if _field_is_skipped[T, fi]():
-                _write_skipped_default[FT_MD](fptr)
+                _write_skipped_default[FieldMD](fptr)
             else:
-                var val = _decode_column[FT_MD](api, stmt, col)
+                var val = _decode_column[FieldMD](api, stmt, col)
                 fptr.unsafe_write(val^)
                 col += 1
             init_count += 1
@@ -357,6 +380,8 @@ def _resolve_struct_column_map[
     var names = List[StringSpan[ImmUntrackedOrigin]](capacity=col_count)
     for c in range(col_count):
         if case .some(p) = api.column_name(stmt, c_int(c)):
+            # SAFETY: `sqlite3_column_name` returns a NUL-terminated UTF-8
+            # string valid until the statement is finalized.
             names.append(
                 StringSpan[ImmUntrackedOrigin](
                     unsafe_from_utf8=CStringSpan[ImmUntrackedOrigin](
@@ -403,21 +428,23 @@ def _decode_struct_mapped[
     comptime ftypes = r.field_types()
 
     var storage = MaybeUninit[T]()
+    # SAFETY: Each field is initialized in order before `unsafe_assume_init`,
+    # and any error path destroys `[0, init_count)` before forgetting `storage`.
     var struct_ptr = storage.unsafe_ptr()
     var init_count = 0
 
     try:
         comptime for fi in range(nfields):
-            comptime FT = ftypes[fi]
-            comptime assert conforms_to(FT, Movable & Deinitable)
-            comptime FT_MD = downcast[FT, Movable & Deinitable]
+            comptime FieldT = ftypes[fi]
+            comptime assert conforms_to(FieldT, Movable & Deinitable)
+            comptime FieldMD = downcast[FieldT, Movable & Deinitable]
             ref field_ref = r.field_ref[fi](struct_ptr[])
-            var fptr = Pointer(to=field_ref).unsafe_bitcast[FT_MD]()
+            var fptr = Pointer(to=field_ref).unsafe_bitcast[FieldMD]()
 
             comptime if _field_is_skipped[T, fi]():
-                _write_skipped_default[FT_MD](fptr)
+                _write_skipped_default[FieldMD](fptr)
             else:
-                var val = _decode_column[FT_MD](api, stmt, col_map[fi])
+                var val = _decode_column[FieldMD](api, stmt, col_map[fi])
                 fptr.unsafe_write(val^)
             init_count += 1
     except err:
@@ -428,9 +455,7 @@ def _decode_struct_mapped[
     return storage^.unsafe_assume_init()
 
 
-struct Row[origin: ImmOrigin](
-    Copyable, ImplicitlyCopyable, Movable, TrivialRegisterPassable
-):
+struct Row[origin: ImmOrigin](TrivialRegisterPassable):
     """Lightweight non-owning view over the current SQLite result row.
 
     Zero-copy accessors (`get_str`, `get_bytes`, `get_blob_bytes`) tie their
@@ -438,15 +463,15 @@ struct Row[origin: ImmOrigin](
     until the next `step()`, `reset()`, or statement finalization.
     """
 
-    var _api: Pointer[_SqliteApi, Self.origin]
+    var _api: ImmPointer[_SqliteApi, Self.origin]
     var _stmt: Int
 
     @inline(.always)
     def __init__(
         out self,
-        api: Pointer[_SqliteApi, Self.origin],
+        api: ImmPointer[_SqliteApi, Self.origin],
         stmt: Int,
-    ):
+    ) __accesses(none Self.origin):
         self._api = api
         self._stmt = stmt
 
@@ -463,6 +488,8 @@ struct Row[origin: ImmOrigin](
     @inline(.always)
     def column_name(self, col: Int) -> StringSpan[Self.origin]:
         if case .some(p) = self._api[].column_name(self._stmt, c_int(col)):
+            # SAFETY: `sqlite3_column_name` returns a NUL-terminated UTF-8
+            # string valid for `Self.origin` (the statement's borrow).
             return StringSpan[Self.origin](
                 unsafe_from_utf8=CStringSpan[Self.origin](
                     unsafe_from_ptr=p.unsafe_origin_cast[Self.origin]()
@@ -520,13 +547,14 @@ struct Row[origin: ImmOrigin](
         return self.get_bool(col)
 
     @inline(.always)
-    def get_bytes(self, col: Int) -> Span[Byte, Self.origin]:
+    def get_bytes(self, col: Int) -> ImmSpan[Byte, Self.origin]:
         """Borrow UTF-8 text column bytes zero-copy."""
         return _col_bytes[Self.origin](self._api[], self._stmt, col)
 
     @inline(.always)
     def get_str(self, col: Int) -> StringSpan[Self.origin]:
         """Borrow TEXT column zero-copy as a `StringSpan`."""
+        # SAFETY: `get_bytes` returns valid UTF-8 from `sqlite3_column_text`.
         return StringSpan[Self.origin](unsafe_from_utf8=self.get_bytes(col))
 
     @inline(.always)
@@ -535,6 +563,7 @@ struct Row[origin: ImmOrigin](
         var b = self.get_bytes(col)
         if len(b) == 0:
             return String("")
+        # SAFETY: `get_bytes` returns valid UTF-8 from `sqlite3_column_text`.
         return String(StringSpan(unsafe_from_utf8=b))
 
     @inline(.always)
@@ -544,19 +573,13 @@ struct Row[origin: ImmOrigin](
         return self.get_text(col)
 
     @inline(.always)
-    def get_blob_bytes(self, col: Int) -> Span[Byte, Self.origin]:
+    def get_blob_bytes(self, col: Int) -> ImmSpan[Byte, Self.origin]:
         """Borrow BLOB column bytes zero-copy."""
         return _col_blob_bytes[Self.origin](self._api[], self._stmt, col)
 
     def get_blob(self, col: Int) -> List[Byte]:
         """Read BLOB column as an owned `List[Byte]`."""
-        var b = self.get_blob_bytes(col)
-        var n = len(b)
-        var out = List[Byte](capacity=n)
-        if n > 0:
-            out.resize(unsafe_uninit_length=n)
-            unsafe_memcpy(dest=out.unsafe_ptr(), src=b.unsafe_ptr(), count=n)
-        return out^
+        return _copy_blob(self.get_blob_bytes(col))
 
     # --- Ergonomic typed accessors & struct reflection ---
 

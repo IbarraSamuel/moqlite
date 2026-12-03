@@ -1,8 +1,8 @@
 """RAII `Database` connection and auto-rollback `Transaction` guard."""
 
-from std.collections import List, Span
+from std.collections import ImmSpan, List
 from std.ffi import c_int
-from std.memory import Pointer
+from std.memory import ImmPointer, Pointer
 
 from .constants import (
     CheckpointMode,
@@ -18,7 +18,9 @@ from .ffi import _SqliteApi, _db_error
 from .statement import Statement
 
 
-def _has_trailing_sql(sql: Span[Byte, _], tail_addr: Int) -> Bool:
+def _has_trailing_sql(sql: ImmSpan[Byte, _], tail_addr: Int) -> Bool:
+    # SAFETY: Comparing `tail_addr` (returned by `sqlite3_prepare_v2`) against
+    # the address range of `sql` does not dereference out-of-bounds memory.
     var start_addr = Int(sql.unsafe_ptr())
     var length = len(sql)
     var end_addr = start_addr + length
@@ -27,17 +29,12 @@ def _has_trailing_sql(sql: Span[Byte, _], tail_addr: Int) -> Bool:
     var idx = tail_addr - start_addr
     while idx < length:
         var b = sql[idx]
-        if (
-            b == Byte(0x20)
-            or b == Byte(0x09)
-            or b == Byte(0x0A)
-            or b == Byte(0x0D)
-            or b == Byte(0x0C)
-            or b == Byte(0x0B)
-            or b == Byte(0x00)
-        ):
-            idx += 1
-            continue
+        match b:
+            case 0x20 | 0x09 | 0x0A | 0x0D | 0x0C | 0x0B | 0x00:
+                idx += 1
+                continue
+            case _:
+                pass
         # Skip `-- ...` line comments
         if b == Byte(0x2D) and idx + 1 < length and sql[idx + 1] == Byte(0x2D):
             idx += 2
@@ -61,7 +58,7 @@ def _has_trailing_sql(sql: Span[Byte, _], tail_addr: Int) -> Bool:
 def _prepare_stmt[
     origin: ImmOrigin
 ](
-    api: Pointer[_SqliteApi, origin], db: Int, sql: Span[Byte, _]
+    api: ImmPointer[_SqliteApi, origin], db: Int, sql: ImmSpan[Byte, _]
 ) raises SqliteError -> Statement[origin]:
     var n = len(sql)
     if n == 0:
@@ -74,6 +71,8 @@ def _prepare_stmt[
         )
     var stmt_handle: Int = 0
     var tail_addr: Int = 0
+    # SAFETY: `sql` points to `n` valid UTF-8 bytes and `stmt_handle` /
+    # `tail_addr` live for the duration of `sqlite3_prepare_v2`.
     var rc = api[].prepare_v2(
         db,
         sql.unsafe_ptr(),
@@ -115,12 +114,12 @@ def _normalize_sqlite_path(database_url: StringSpan) -> Tuple[String, Bool]:
         return (String(s), True)
     if s.startswith("sqlite://"):
         var stripped = s.removeprefix("sqlite://")
-        if Bool(stripped.find("?")):
+        if "?" in stripped:
             return (String(t"file:{stripped}"), True)
         return (String(stripped), False)
     if s.startswith("sqlite:"):
         var stripped = s.removeprefix("sqlite:")
-        if Bool(stripped.find("?")):
+        if "?" in stripped:
             return (String(t"file:{stripped}"), True)
         return (String(stripped), False)
     return (String(s), False)
@@ -156,14 +155,14 @@ struct Savepoint[origin: ImmOrigin](Movable):
     on scope exit unless `sp^.release()` (or `sp^.commit()`) is called.
     """
 
-    var _api: Pointer[_SqliteApi, Self.origin]
+    var _api: ImmPointer[_SqliteApi, Self.origin]
     var _db: Int
     var _quoted_name: String
     var _active: Bool
 
     def __init__(
         out self,
-        api: Pointer[_SqliteApi, Self.origin],
+        api: ImmPointer[_SqliteApi, Self.origin],
         db: Int,
         name: StringSpan,
     ) raises SqliteError:
@@ -250,7 +249,7 @@ struct Savepoint[origin: ImmOrigin](Movable):
 
     @inline(.always)
     def prepare(
-        self, sql: Span[Byte, _]
+        self, sql: ImmSpan[Byte, _]
     ) raises SqliteError -> Statement[Self.origin]:
         return _prepare_stmt(self._api, self._db, sql)
 
@@ -281,20 +280,20 @@ struct Savepoint[origin: ImmOrigin](Movable):
     def execute_many_structs[
         T: AnyType
     ](
-        self, sql: StringSpan, items: Span[T, _], *, strict: Bool = False
+        self, sql: StringSpan, items: ImmSpan[T, _], *, strict: Bool = False
     ) raises SqliteError -> Int64:
         var st = self.prepare(sql)
         return st.execute_many_structs(items, strict=strict)
 
     def query_all[
-        T: Copyable & Deinitable, *Ts: AnyType
+        T: Movable & Deinitable, *Ts: AnyType
     ](self, sql: StringSpan, *args: *Ts) raises SqliteError -> List[T]:
         var st = self.prepare(sql)
         st.bind_all(*args)
         return st.query_all[T]()
 
     def query_all_by_name[
-        T: Copyable & Deinitable, *Ts: AnyType
+        T: Movable & Deinitable, *Ts: AnyType
     ](self, sql: StringSpan, *args: *Ts) raises SqliteError -> List[T]:
         var st = self.prepare(sql)
         st.bind_all(*args)
@@ -347,6 +346,7 @@ struct Savepoint[origin: ImmOrigin](Movable):
 
     @inline(.always)
     def errmsg(self) -> String:
+        # SAFETY: `sqlite3_errmsg` returns a valid NUL-terminated UTF-8 string.
         return String(unsafe_from_utf8_ptr=self._api[].errmsg(self._db))
 
     @inline(.always)
@@ -366,13 +366,13 @@ struct Transaction[origin: ImmOrigin](Movable):
     transaction is active, then finish with `tx^.commit()`.
     """
 
-    var _api: Pointer[_SqliteApi, Self.origin]
+    var _api: ImmPointer[_SqliteApi, Self.origin]
     var _db: Int
     var _active: Bool
 
     def __init__(
         out self,
-        api: Pointer[_SqliteApi, Self.origin],
+        api: ImmPointer[_SqliteApi, Self.origin],
         db: Int,
         mode: TransactionMode,
     ) raises SqliteError:
@@ -380,6 +380,7 @@ struct Transaction[origin: ImmOrigin](Movable):
         self._db = db
         self._active = False
         var sql_c = mode._begin_cstr()
+        # SAFETY: `_begin_cstr()` returns a NUL-terminated static SQL string.
         var rc = api[].exec(db, sql_c.unsafe_ptr(), Int(0), Int(0), Int(0))
         if rc != SQLITE_OK:
             raise _db_error(api[], db, rc, "begin")
@@ -388,6 +389,7 @@ struct Transaction[origin: ImmOrigin](Movable):
     def __deinit__(deinit self):
         if self._active:
             var sql_c: StaticString = "ROLLBACK;\0"
+            # SAFETY: `sql_c` is a NUL-terminated static SQL string.
             _ = self._api[].exec(
                 self._db, sql_c.unsafe_ptr(), Int(0), Int(0), Int(0)
             )
@@ -403,6 +405,7 @@ struct Transaction[origin: ImmOrigin](Movable):
         if not self._active:
             return
         var sql_c: StaticString = "COMMIT;\0"
+        # SAFETY: `sql_c` is a NUL-terminated static SQL string.
         var rc = self._api[].exec(
             self._db, sql_c.unsafe_ptr(), Int(0), Int(0), Int(0)
         )
@@ -410,6 +413,7 @@ struct Transaction[origin: ImmOrigin](Movable):
             var err = _db_error(self._api[], self._db, rc, "commit")
             if self._api[].get_autocommit(self._db) == 0:
                 var rb_c: StaticString = "ROLLBACK;\0"
+                # SAFETY: `rb_c` is a NUL-terminated static SQL string.
                 _ = self._api[].exec(
                     self._db, rb_c.unsafe_ptr(), Int(0), Int(0), Int(0)
                 )
@@ -421,6 +425,7 @@ struct Transaction[origin: ImmOrigin](Movable):
         if not self._active:
             return
         var sql_c: StaticString = "ROLLBACK;\0"
+        # SAFETY: `sql_c` is a NUL-terminated static SQL string.
         var rc = self._api[].exec(
             self._db, sql_c.unsafe_ptr(), Int(0), Int(0), Int(0)
         )
@@ -449,7 +454,7 @@ struct Transaction[origin: ImmOrigin](Movable):
 
     @inline(.always)
     def prepare(
-        self, sql: Span[Byte, _]
+        self, sql: ImmSpan[Byte, _]
     ) raises SqliteError -> Statement[Self.origin]:
         """Prepare a statement within this transaction."""
         return _prepare_stmt(self._api, self._db, sql)
@@ -485,7 +490,7 @@ struct Transaction[origin: ImmOrigin](Movable):
     def execute_many_structs[
         T: AnyType
     ](
-        self, sql: StringSpan, items: Span[T, _], *, strict: Bool = False
+        self, sql: StringSpan, items: ImmSpan[T, _], *, strict: Bool = False
     ) raises SqliteError -> Int64:
         """Prepare once and execute for every struct in `items`, returning total rows changed.
         """
@@ -493,14 +498,14 @@ struct Transaction[origin: ImmOrigin](Movable):
         return st.execute_many_structs(items, strict=strict)
 
     def query_all[
-        T: Copyable & Deinitable, *Ts: AnyType
+        T: Movable & Deinitable, *Ts: AnyType
     ](self, sql: StringSpan, *args: *Ts) raises SqliteError -> List[T]:
         var st = self.prepare(sql)
         st.bind_all(*args)
         return st.query_all[T]()
 
     def query_all_by_name[
-        T: Copyable & Deinitable, *Ts: AnyType
+        T: Movable & Deinitable, *Ts: AnyType
     ](self, sql: StringSpan, *args: *Ts) raises SqliteError -> List[T]:
         var st = self.prepare(sql)
         st.bind_all(*args)
@@ -553,6 +558,7 @@ struct Transaction[origin: ImmOrigin](Movable):
 
     @inline(.always)
     def errmsg(self) -> String:
+        # SAFETY: `sqlite3_errmsg` returns a valid NUL-terminated UTF-8 string.
         return String(unsafe_from_utf8_ptr=self._api[].errmsg(self._db))
 
     @inline(.always)
@@ -581,6 +587,7 @@ struct Database(Movable):
     def __deinit__(deinit self):
         if self._db != 0:
             _ = self._api.close_v2(self._db)
+        # Keep `libsqlite3` loaded until after `sqlite3_close_v2` returns.
         _ = Bool(self._api._lib)
 
     def close(deinit self) raises SqliteError:
@@ -595,8 +602,10 @@ struct Database(Movable):
             if rc != SQLITE_OK:
                 var err = _db_error(self._api, self._db, rc, "close")
                 _ = self._api.close_v2(self._db)
+                # Keep `libsqlite3` loaded until after `sqlite3_close_v2` returns.
                 _ = Bool(self._api._lib)
                 raise err^
+        # Keep `libsqlite3` loaded until after `sqlite3_close` returns.
         _ = Bool(self._api._lib)
 
     @staticmethod
@@ -606,9 +615,7 @@ struct Database(Movable):
         """Open a SQLite database (file path, `file:...` URI, `sqlite://...`, or `:memory:`).
         """
         var api = _SqliteApi(options.library_path)
-        var norm = _normalize_sqlite_path(database_url)
-        var path = norm[0].copy()
-        var needs_uri = norm[1]
+        var (path, needs_uri) = _normalize_sqlite_path(database_url)
         var db_handle: Int = 0
         var rc = api.open_v2(
             path.as_c_string_span().ptr(),
@@ -620,6 +627,7 @@ struct Database(Movable):
             var err = _db_error(api, db_handle, rc, "open")
             if db_handle != 0:
                 _ = api.close_v2(db_handle)
+            # Keep `libsqlite3` loaded until after `sqlite3_close_v2` returns.
             _ = Bool(api._lib)
             raise err^
 
@@ -631,6 +639,7 @@ struct Database(Movable):
             if brc != SQLITE_OK:
                 raise _db_error(db._api, db._db, brc, "busy_timeout")
         var main_c: StaticString = "main\0"
+        # SAFETY: `main_c` is a NUL-terminated static C string.
         var is_readonly = (
             options.read_only
             or db._api.db_readonly(db._db, main_c.unsafe_ptr()) == 1
@@ -653,6 +662,7 @@ struct Database(Movable):
 
     @inline(.always)
     def errmsg(self) -> String:
+        # SAFETY: `sqlite3_errmsg` returns a valid NUL-terminated UTF-8 string.
         return String(unsafe_from_utf8_ptr=self._api.errmsg(self._db))
 
     @inline(.always)
@@ -665,6 +675,7 @@ struct Database(Movable):
 
     @inline(.always)
     def sqlite_version(self) -> String:
+        # SAFETY: `sqlite3_libversion` returns a static NUL-terminated UTF-8 string.
         return String(unsafe_from_utf8_ptr=self._api.libversion())
 
     @inline(.always)
@@ -704,7 +715,7 @@ struct Database(Movable):
 
     def wal_checkpoint(
         self,
-        mode: CheckpointMode = CheckpointMode.passive,
+        mode: CheckpointMode = .passive,
         db_name: StringSpan = "main",
     ) raises SqliteError -> CheckpointResult:
         """Run `sqlite3_wal_checkpoint_v2` on `db_name` and return frame counts.
@@ -771,7 +782,7 @@ struct Database(Movable):
 
     @inline(.always)
     def prepare(
-        ref self, sql: Span[Byte, _]
+        ref self, sql: ImmSpan[Byte, _]
     ) raises SqliteError -> Statement[origin_of(self._api)]:
         """Prepare a parameterized SQL statement directly from UTF-8 bytes (zero allocation).
         """
@@ -812,7 +823,7 @@ struct Database(Movable):
     def execute_many_structs[
         T: AnyType
     ](
-        ref self, sql: StringSpan, items: Span[T, _], *, strict: Bool = False
+        ref self, sql: StringSpan, items: ImmSpan[T, _], *, strict: Bool = False
     ) raises SqliteError -> Int64:
         """Prepare once and execute for every struct in `items`, returning total rows changed.
         """
@@ -820,7 +831,7 @@ struct Database(Movable):
         return st.execute_many_structs(items, strict=strict)
 
     def query_all[
-        T: Copyable & Deinitable, *Ts: AnyType
+        T: Movable & Deinitable, *Ts: AnyType
     ](ref self, sql: StringSpan, *args: *Ts) raises SqliteError -> List[T]:
         """Prepare, bind `*args`, and decode all rows positionally into `List[T]`.
         """
@@ -829,7 +840,7 @@ struct Database(Movable):
         return st.query_all[T]()
 
     def query_all_by_name[
-        T: Copyable & Deinitable, *Ts: AnyType
+        T: Movable & Deinitable, *Ts: AnyType
     ](ref self, sql: StringSpan, *args: *Ts) raises SqliteError -> List[T]:
         """Prepare, bind `*args`, and decode all rows by SQL column name into `List[T]`.
         """
@@ -881,7 +892,7 @@ struct Database(Movable):
     # --- Transactions (RAII + Manual) ---
 
     def transaction(
-        ref self, mode: TransactionMode = TransactionMode.immediate
+        ref self, mode: TransactionMode = .immediate
     ) raises SqliteError -> Transaction[origin_of(self._api)]:
         """Start an RAII transaction that auto-rolls back on drop unless `tx^.commit()` is called.
         """
