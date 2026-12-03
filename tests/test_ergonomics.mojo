@@ -9,7 +9,6 @@ from std.testing import (
 )
 
 from moqlite import (
-    ColumnType,
     Database,
     FromSql,
     Null,
@@ -18,7 +17,6 @@ from moqlite import (
     SqlValue,
     SqliteError,
     ToSql,
-    TransactionMode,
     sql_attr,
 )
 
@@ -67,8 +65,14 @@ struct Product(Copyable, Equatable, Movable, Writable):
     var transient: Int
 
 
+@fieldwise_init
+struct MoveOnlyProduct(Movable):
+    var id: Int64
+    var name: String
+
+
 def _failing_tx(ref db: Database) raises:
-    var tx = db.transaction(TransactionMode.immediate)
+    var tx = db.transaction(.immediate)
     assert_true(db.in_transaction())
     _ = tx.execute("INSERT INTO items (name) VALUES (?)", "rolled-back")
     # Exit without calling tx^.commit() -> __deinit__ auto-rolls back!
@@ -176,13 +180,13 @@ def test_raii_transaction_commit_and_auto_rollback() raises:
     db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL);")
 
     # Auto-rollback when raising inside transaction
-    with assert_raises():
+    with assert_raises[Error]():
         _failing_tx(db)
     assert_false(db.in_transaction())
     assert_equal(db.query_scalar[Int64]("SELECT COUNT(*) FROM items"), Int64(0))
 
     # Explicit commit persists changes
-    var tx = db.transaction(TransactionMode.immediate)
+    var tx = db.transaction(.immediate)
     assert_true(db.in_transaction())
     _ = db.execute("INSERT INTO items (name) VALUES (?)", "persisted")
     tx^.commit()
@@ -190,7 +194,7 @@ def test_raii_transaction_commit_and_auto_rollback() raises:
     assert_equal(db.query_scalar[Int64]("SELECT COUNT(*) FROM items"), Int64(1))
 
     # Explicit rollback discards changes
-    var tx2 = db.transaction(TransactionMode.immediate)
+    var tx2 = db.transaction(.immediate)
     _ = tx2.execute("INSERT INTO items (name) VALUES (?)", "discarded")
     tx2^.rollback()
     assert_false(db.in_transaction())
@@ -247,13 +251,13 @@ def test_row_iter_error_capture_and_try_next() raises:
     assert_equal(total, Int64(6))
 
     # Mid-iteration error: row 1 succeeds, row 2 triggers SQLITE_TOOBIG.
-    comptime FAIL_SQL = (
+    comptime fail_sql = (
         "SELECT CASE WHEN n = 2 THEN zeroblob(10000000000) ELSE n END"
         " FROM (SELECT 1 AS n UNION ALL SELECT 2 AS n)"
     )
 
     # 1. RowIter captures the error instead of silently returning StopIteration.
-    var st1 = db.prepare(FAIL_SQL)
+    var st1 = db.prepare(fail_sql)
     var seen = 0
     var it = st1.rows()
     for row in it:
@@ -270,7 +274,7 @@ def test_row_iter_error_capture_and_try_next() raises:
     assert_true(caught_iter_err)
 
     # 2. try_next() raises the SqliteError directly.
-    var st2 = db.prepare(FAIL_SQL)
+    var st2 = db.prepare(fail_sql)
     var seen2 = 0
     var first_val: Int64 = 0
     var caught_try_next = False
@@ -310,9 +314,9 @@ def test_query_one_and_decode_validation() raises:
     )
 
     # query_one raises on 0 rows and on >1 rows.
-    with assert_raises():
+    with assert_raises[SqliteError]():
         _ = db.query_one[Int64]("SELECT id FROM products WHERE id = 999")
-    with assert_raises():
+    with assert_raises[SqliteError]():
         _ = db.query_one[Int64]("SELECT id FROM products")
 
     # Positional decode raises SQLITE_MISMATCH if fewer columns than fields.
@@ -343,7 +347,7 @@ def test_query_one_and_decode_validation() raises:
     assert_true(caught_null)
 
     # By-name decode raises when a required column is missing.
-    with assert_raises():
+    with assert_raises[SqliteError]():
         _ = db.query_all_by_name[Product]("SELECT id, price FROM products")
 
 
@@ -430,14 +434,14 @@ def test_raii_savepoints_and_nesting() raises:
     db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL);")
 
     # Reject empty savepoint name.
-    with assert_raises():
+    with assert_raises[SqliteError]():
         var _bad = db.savepoint("")
 
     # Outer transaction persists even when an inner savepoint rolls back on error.
     var tx = db.transaction(.immediate)
     _ = tx.execute("INSERT INTO items (name) VALUES (?)", "outer-kept")
 
-    with assert_raises():
+    with assert_raises[Error]():
         _failing_savepoint(db)
 
     # Nested savepoint with quotes in name commits cleanly into outer tx.
@@ -485,7 +489,7 @@ def test_bind_struct_and_execute_many_structs() raises:
     assert_equal(changed, Int64(1))
 
     # strict=True raises because `id` field has no placeholder in SQL.
-    with assert_raises():
+    with assert_raises[SqliteError]():
         _ = db.execute_struct(
             (
                 "INSERT INTO products (product_name, price, note)"
@@ -541,7 +545,7 @@ def test_sql_value_custom_traits_and_tuple_decoding() raises:
     assert_equal(vals[1].as_int64().or_else(0), Int64(42))
     assert_equal(vals[2].as_float64().or_else(0.0), 3.5)
     assert_equal(vals[3].as_text().or_else(String("")), "hi")
-    assert_true(vals[4].column_type() == ColumnType.blob)
+    assert_true(vals[4].column_type() == .blob)
 
     var st_dyn = db.prepare("SELECT v FROM dyn WHERE rowid = 2")
     assert_true(st_dyn.step())
@@ -621,10 +625,46 @@ def test_sql_value_custom_traits_and_tuple_decoding() raises:
     assert_equal(one_tup[1], Role(String("admin")))
 
     # Tuple column count mismatch raises SQLITE_MISMATCH
-    with assert_raises():
+    with assert_raises[SqliteError]():
         _ = db.query_one[Tuple[Int64, String, String]](
             "SELECT id, role FROM accounts WHERE id = ?", Int64(1)
         )
+
+
+def test_move_only_struct_and_accesses_contracts() raises:
+    var db = Database.open_in_memory()
+    db.exec("CREATE TABLE things (id INTEGER PRIMARY KEY, name TEXT NOT NULL);")
+    _ = db.execute("INSERT INTO things (name) VALUES (?)", "alpha")
+    _ = db.execute("INSERT INTO things (name) VALUES (?)", "beta")
+
+    # Move-only (non-Copyable) structs decode directly into List[T]
+    var positional = db.query_all[MoveOnlyProduct](
+        "SELECT id, name FROM things ORDER BY id"
+    )
+    assert_equal(len(positional), 2)
+    assert_equal(positional[0].id, Int64(1))
+    assert_equal(positional[0].name, "alpha")
+    assert_equal(positional[1].name, "beta")
+
+    var by_name = db.query_all_by_name[MoveOnlyProduct](
+        "SELECT name, id FROM things ORDER BY id DESC"
+    )
+    assert_equal(len(by_name), 2)
+    assert_equal(by_name[0].name, "beta")
+    assert_equal(by_name[1].name, "alpha")
+
+    # __accesses(imm Self.stmt_origin) on RowIter.error()/check() allows
+    # reading the iterator's error status alongside immutable statement reads.
+    var st = db.prepare("SELECT id, name FROM things ORDER BY id")
+    var it = st.rows()
+    var count = 0
+    for _ in it:
+        count += 1
+    assert_equal(count, 2)
+    assert_false(Bool(it.error()))
+    assert_false(Bool(st.last_error()))
+    it.check()
+    st.check_error()
 
 
 def main() raises:

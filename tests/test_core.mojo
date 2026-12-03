@@ -10,8 +10,6 @@ from std.testing import (
 )
 
 from moqlite import (
-    CheckpointMode,
-    ColumnType,
     Database,
     JournalMode,
     Null,
@@ -24,7 +22,6 @@ from moqlite import (
     SQLITE_READONLY,
     SqliteError,
     Synchronous,
-    ThreadMode,
 )
 
 
@@ -78,11 +75,11 @@ def test_types_blobs_and_zero_copy_reads() raises:
     )
     assert_true(q.step())
     assert_equal(q.column_count(), 6)
-    assert_true(q.column_type(0) == ColumnType.integer)
-    assert_true(q.column_type(1) == ColumnType.text)
-    assert_true(q.column_type(2) == ColumnType.float)
-    assert_true(q.column_type(4) == ColumnType.blob)
-    assert_true(q.column_type(5) == ColumnType.null)
+    assert_true(q.column_type(0) == .integer)
+    assert_true(q.column_type(1) == .text)
+    assert_true(q.column_type(2) == .float)
+    assert_true(q.column_type(4) == .blob)
+    assert_true(q.column_type(5) == .null)
 
     assert_equal(q.column_int64(0), Int64(1))
     assert_equal(q.column_str(1), "Ray-Ban")
@@ -121,7 +118,7 @@ def test_prepared_statement_reuse_and_named_params() raises:
     assert_equal(total, Int64(1000))
 
     # Constraint error check
-    with assert_raises():
+    with assert_raises[SqliteError]():
         _ = db.execute("INSERT INTO kv (k, v) VALUES (?, ?)", "k0", Int64(99))
     assert_equal(db.errcode(), Int32(SQLITE_CONSTRAINT))
 
@@ -202,13 +199,13 @@ def test_structured_sqlite_error_and_extended_codes() raises:
 
 def test_prepare_rejects_empty_comment_and_multi_statement() raises:
     var db = Database.open_in_memory()
-    with assert_raises():
+    with assert_raises[SqliteError]():
         _ = db.prepare("")
-    with assert_raises():
+    with assert_raises[SqliteError]():
         _ = db.prepare("   \n\t  ")
-    with assert_raises():
+    with assert_raises[SqliteError]():
         _ = db.prepare("-- only a comment")
-    with assert_raises():
+    with assert_raises[SqliteError]():
         _ = db.prepare("SELECT 1; SELECT 2;")
 
     # Trailing whitespace and SQL comments after a single statement are valid.
@@ -236,9 +233,9 @@ def test_empty_string_empty_blob_and_span_binding() raises:
 
     var st = db.prepare("SELECT t, b FROM raw ORDER BY rowid")
     assert_true(st.step())
-    assert_true(st.column_type(0) == ColumnType.text)
+    assert_true(st.column_type(0) == .text)
     assert_equal(st.column_str(0), "")
-    assert_true(st.column_type(1) == ColumnType.blob)
+    assert_true(st.column_type(1) == .blob)
     assert_equal(len(st.column_blob_bytes(1)), 0)
 
     assert_true(st.step())
@@ -259,13 +256,12 @@ def test_uri_readonly_thread_mode_and_explicit_close() raises:
     var db_path = String("/tmp/moqlite_phase1_uri_test.db")
     try:
         remove(db_path)
-    except:
-        pass
+    except e:
+        if e.kind() != .not_found:
+            raise e
 
     # Create file DB, write a row, and close explicitly.
-    var db = Database.open(
-        db_path, OpenOptions(thread_mode=ThreadMode.no_mutex)
-    )
+    var db = Database.open(db_path, OpenOptions(thread_mode=.no_mutex))
     db.exec("CREATE TABLE t (x INTEGER);")
     _ = db.execute("INSERT INTO t (x) VALUES (?)", Int64(7))
     db^.close()
@@ -305,8 +301,9 @@ def test_uri_readonly_thread_mode_and_explicit_close() raises:
     for suffix in ["", "-wal", "-shm"]:
         try:
             remove(String(t"{db_path}{suffix}"))
-        except:
-            pass
+        except e:
+            if e.kind() != .not_found:
+                raise e
 
 
 def test_run_drains_returning_rows() raises:
@@ -346,7 +343,7 @@ def test_statement_inspection_and_row_helpers() raises:
     var expanded = ins.expanded_sql()
     assert_true(Bool(expanded))
     if case .some(ref sql_txt) = expanded:
-        assert_true(Bool(sql_txt.find("'cpu'")))
+        assert_true("'cpu'" in sql_txt)
     ins.run()
     ins.reset()
     ins.bind_all(Null(), Null(), Null(), Null())
@@ -391,15 +388,16 @@ def test_wal_checkpoint_and_online_backup() raises:
     for suffix in ["", "-wal", "-shm"]:
         try:
             remove(String(t"{db_path}{suffix}"))
-        except:
-            pass
+        except e:
+            if e.kind() != .not_found:
+                raise e
 
     # File-backed WAL DB + checkpoint
     var disk_db = Database.open(db_path)
     disk_db.exec("CREATE TABLE logs (id INTEGER PRIMARY KEY, msg TEXT);")
     _ = disk_db.execute("INSERT INTO logs (msg) VALUES (?)", "one")
     _ = disk_db.execute("INSERT INTO logs (msg) VALUES (?)", "two")
-    var ckpt = disk_db.wal_checkpoint(CheckpointMode.truncate)
+    var ckpt = disk_db.wal_checkpoint(.truncate)
     assert_true(ckpt.log_frames >= Int32(0))
     assert_true(ckpt.checkpointed_frames >= Int32(0))
 
@@ -424,8 +422,9 @@ def test_wal_checkpoint_and_online_backup() raises:
     for suffix in ["", "-wal", "-shm"]:
         try:
             remove(String(t"{db_path}{suffix}"))
-        except:
-            pass
+        except e:
+            if e.kind() != .not_found:
+                raise e
 
 
 def main() raises:

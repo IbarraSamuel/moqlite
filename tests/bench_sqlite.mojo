@@ -2,7 +2,7 @@
 
 from std.time import perf_counter_ns
 
-from moqlite import Database, TransactionMode
+from moqlite import Database
 
 
 @fieldwise_init
@@ -24,16 +24,16 @@ def main() raises:
         ");"
     )
 
-    comptime N: Int = 50_000
+    comptime num_rows: Int = 50_000
     var name_buf = String("RAY-BAN-OPTIC")
 
     # 1. Prepared-statement reuse + SQLITE_STATIC zero-copy insert inside RAII transaction
     var t0 = perf_counter_ns()
-    var tx = db.transaction(TransactionMode.immediate)
+    var tx = db.transaction(.immediate)
     var ins = db.prepare(
         "INSERT INTO brands (serial, name, price) VALUES (?, ?, ?)"
     )
-    for i in range(N):
+    for i in range(num_rows):
         ins.reset()
         ins.bind_int64(1, Int64(100000 + i))
         ins.unsafe_bind_text_static(2, name_buf)
@@ -68,39 +68,22 @@ def main() raises:
     var dt_named_ms = Float64(perf_counter_ns() - t0) / 1_000_000.0
 
     print(
-        "Rows:",
-        N,
-        "| checksum:",
-        sum_serial,
-        total_name_bytes,
-        len(rows),
-        len(rows_named),
+        t"Rows: {num_rows} | checksum: {sum_serial} {total_name_bytes}"
+        t" {len(rows)} {len(rows_named)}"
     )
     print(
-        "  insert (reuse + static bind):",
-        dt_ins_ms,
-        "ms (",
-        Int(Float64(N) / (dt_ins_ms / 1000.0)),
-        "rows/s )",
+        t"  insert (reuse + static bind): {dt_ins_ms} ms"
+        t" ({Int(Float64(num_rows) / (dt_ins_ms / 1000.0))} rows/s)"
     )
     print(
-        "  scan manual (zero-copy str): ",
-        dt_manual_ms,
-        "ms (",
-        Int(Float64(N) / (dt_manual_ms / 1000.0)),
-        "rows/s )",
+        t"  scan manual (zero-copy str):  {dt_manual_ms} ms"
+        t" ({Int(Float64(num_rows) / (dt_manual_ms / 1000.0))} rows/s)"
     )
     print(
-        "  query_all[Struct] (pos):     ",
-        dt_reflect_ms,
-        "ms (",
-        Int(Float64(N) / (dt_reflect_ms / 1000.0)),
-        "rows/s )",
+        t"  query_all[Struct] (pos):      {dt_reflect_ms} ms"
+        t" ({Int(Float64(num_rows) / (dt_reflect_ms / 1000.0))} rows/s)"
     )
     print(
-        "  query_all_by_name[Struct]:   ",
-        dt_named_ms,
-        "ms (",
-        Int(Float64(N) / (dt_named_ms / 1000.0)),
-        "rows/s )",
+        t"  query_all_by_name[Struct]:    {dt_named_ms} ms"
+        t" ({Int(Float64(num_rows) / (dt_named_ms / 1000.0))} rows/s)"
     )

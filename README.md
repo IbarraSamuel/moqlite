@@ -377,7 +377,7 @@ def main() raises:
     )
 ```
 
-> **Note on `NULL` safety:** Decoding a SQL `NULL` into a non-`Optional` field raises a descriptive `Error` and automatically destroys any fields already initialized in the partial struct before unwinding.
+> **Note on `NULL` safety:** Decoding a SQL `NULL` into a non-`Optional` field raises a descriptive `SqliteError` (`SQLITE_MISMATCH`) and automatically destroys any fields already initialized in the partial struct before unwinding.
 
 ### 4. Streaming Rows & Zero-Copy Views
 
@@ -404,7 +404,7 @@ def main() raises:
 
     # Option A: Direct error-propagating streaming with `try_next()`
     var stmt = db.prepare("SELECT id, kind, payload FROM events ORDER BY id")
-    while case .Some(row) = stmt.try_next():
+    while case .some(row) = stmt.try_next():
         var id = row.get_int64(0)
         var kind = row.get_str(1)  # Zero-copy StringSpan
 
@@ -598,7 +598,7 @@ def main() raises:
 | `Float64`, `Float32` | `REAL` | Yes | Yes |
 | `String` | `TEXT` | Yes | Yes |
 | `StaticString`, `StringSpan`, `StringLiteral` | `TEXT` | Yes (zero-alloc; `SQLITE_STATIC` for static/literal) | Zero-copy via `get_str` / `column_str` |
-| `List[Byte]`, `Span[Byte, _]` | `BLOB` | Yes | `List[Byte]` (zero-copy via `get_blob_bytes` / `column_blob_bytes`) |
+| `List[Byte]`, `ImmSpan[Byte, _]` | `BLOB` | Yes | `List[Byte]` (zero-copy via `get_blob_bytes` / `column_blob_bytes`) |
 | `Optional[T]` (any supported `T`) | `T` or `NULL` | Yes | Yes |
 | `Null`, `None` (`NoneType`) | `NULL` | Yes | — |
 | `SqlValue` | Any of the 5 storage classes | Yes | Yes (`row.get_value`, `query_all[SqlValue]`) |
@@ -632,7 +632,7 @@ pixi run bench
 2. **Compile-time unrolled binding & decoding**: `bind_all(*args)` and struct reflection use `comptime for` + `reflect[T]`, emitting straight-line typed C calls with zero runtime type dispatch or boxing.
 3. **One-time column map for by-name queries**: `query_all_by_name[T]` resolves SQL column names into a stack-allocated `Array[Int, field_count]` once on the first row—making by-name decoding within ~2% of positional decoding across 50,000 rows.
 4. **In-place `MaybeUninit[T]` struct construction**: Fields are written directly into uninitialized struct storage without intermediate dictionaries, tuples, or default-construction + overwrite passes.
-5. **Origin-tracked zero-copy views**: `column_str`, `column_bytes`, `column_blob_bytes`, and their `Row` equivalents wrap SQLite's internal pointers directly in `StringSpan` / `Span[Byte, origin]` with zero allocation.
+5. **Origin-tracked zero-copy views & `__accesses(...)` contracts**: `column_str`, `column_bytes`, `column_blob_bytes`, and their `Row` equivalents wrap SQLite's internal pointers directly in `StringSpan` / `ImmSpan[Byte, origin]` with zero allocation, while `__accesses(...)` contracts refine read/no-access exclusivity on `Statement`, `Row`, `RowIter`, and `MappedRowReader`.
 
 ---
 
