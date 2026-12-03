@@ -41,21 +41,20 @@ struct sql_attr:
 
 
 def _field_is_skipped[T: AnyType, idx: Int]() -> Bool:
-    comptime FT = type_of(reflect[T].field_annotations[idx]()).Ts
-    var found = False
-    comptime for i in range(FT.length):
-        comptime if FT[i] == _SqlSkip:
-            found = True
-    return found
+    comptime FieldAnnTypes = type_of(reflect[T].field_annotations[idx]()).Ts
+    comptime for i in range(FieldAnnTypes.length):
+        comptime if FieldAnnTypes[i] == _SqlSkip:
+            return True
+    return False
 
 
 def _field_column_name[T: AnyType, idx: Int]() -> StaticString:
-    comptime FT = type_of(reflect[T].field_annotations[idx]()).Ts
-    comptime if FT.length > 0:
+    comptime FieldAnnTypes = type_of(reflect[T].field_annotations[idx]()).Ts
+    comptime if FieldAnnTypes.length > 0:
         var attrs = reflect[T].field_annotations[idx]()
         var renamed = Optional[StaticString](None)
-        comptime for i in range(FT.length):
-            comptime if FT[i] == _SqlColumn:
+        comptime for i in range(FieldAnnTypes.length):
+            comptime if FieldAnnTypes[i] == _SqlColumn:
                 renamed = rebind[_SqlColumn](attrs[i]).name
         if case .some(col) = renamed:
             return col
@@ -65,9 +64,11 @@ def _field_column_name[T: AnyType, idx: Int]() -> StaticString:
 def _write_skipped_default[
     FieldT: Movable & Deinitable
 ](dst: MutPointer[FieldT, _]):
-    comptime assert conforms_to(FieldT, Defaultable), String(
+    comptime assert conforms_to(FieldT, Defaultable), (
         t"Skipped SQL field of type '{reflect[FieldT].name()}' must be"
         t" Defaultable."
     )
     comptime DefT = downcast[FieldT, Defaultable & Movable]
+    # SAFETY: `dst` points to uninitialized field storage inside `MaybeUninit`
+    # with the exact layout and alignment of `FieldT`.
     dst.unsafe_write(rebind_var[FieldT](DefT()))

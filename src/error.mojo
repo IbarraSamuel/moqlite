@@ -17,7 +17,7 @@ from .constants import (
 )
 
 
-struct SqliteError(Copyable, Equatable, ImplicitlyCopyable, Movable, Writable):
+struct SqliteError(Equatable, ImplicitlyCopyable, Writable):
     """Structured error raised by `moqlite` operations.
 
     Captures SQLite's primary result code (`code`), extended result code
@@ -113,10 +113,5 @@ struct SqliteError(Copyable, Equatable, ImplicitlyCopyable, Movable, Writable):
 
     def write_to(self, mut writer: Some[Writer]):
         writer.write(
-            "moqlite[",
-            self.operation,
-            "] (",
-            self.extended_code,
-            "): ",
-            self.message,
+            t"moqlite[{self.operation}] ({self.extended_code}): {self.message}"
         )

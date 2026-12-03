@@ -23,6 +23,9 @@ struct _CSym[Ret: RegisterPassable](TrivialRegisterPassable):
 
     @inline(.always)
     def __call__[*T: AnyType](self, *args: *T) -> Self.Ret:
+        # SAFETY: `self._ptr` was resolved from `libsqlite3` via `dlsym` for a
+        # C-ABI function matching `(*T) -> Self.Ret`, and `_SqliteApi._lib`
+        # keeps the shared library loaded for the lifetime of this table.
         var fn_ptr = Pointer(to=self._ptr).unsafe_bitcast[
             def(*a: *T) thin abi("C") -> Self.Ret
         ]()[]
@@ -38,6 +41,9 @@ struct _CVoidSym(TrivialRegisterPassable):
 
     @inline(.always)
     def __call__[*T: AnyType](self, *args: *T):
+        # SAFETY: `self._ptr` was resolved from `libsqlite3` via `dlsym` for a
+        # C-ABI `void` function matching `(*T) -> None`, and `_SqliteApi._lib`
+        # keeps the shared library loaded for the lifetime of this table.
         var fn_ptr = Pointer(to=self._ptr).unsafe_bitcast[
             def(*a: *T) thin abi("C") -> None
         ]()[]
@@ -51,6 +57,8 @@ def _resolve_void(
         raise SqliteError.library(
             "dlsym", String(t"libsqlite3 symbol not found: '{name}'")
         )
+    # SAFETY: The resolved symbol address stays valid for as long as `_SqliteApi`
+    # keeps `lib` alive in `self._lib`.
     return _CVoidSym(sym.unsafe_origin_cast[ImmUntrackedOrigin]())
 
 
@@ -61,6 +69,8 @@ def _resolve[
         raise SqliteError.library(
             "dlsym", String(t"libsqlite3 symbol not found: '{name}'")
         )
+    # SAFETY: The resolved symbol address stays valid for as long as `_SqliteApi`
+    # keeps `lib` alive in `self._lib`.
     return _CSym[Ret](sym.unsafe_origin_cast[ImmUntrackedOrigin]())
 
 
@@ -78,17 +88,17 @@ def _open_sqlite_lib(
     # Prefer conda/pixi-packaged libsqlite if CONDA_PREFIX is active, falling back
     # to the system dynamic library path.
     var conda_prefix = getenv("CONDA_PREFIX", "")
-    comptime LIB_NAME = (
+    comptime lib_name = (
         "libsqlite3.dylib" if CompilationTarget.is_macos() else "libsqlite3.so.0"
     )
     if conda_prefix.byte_length() > 0:
-        var conda_lib = String(t"{conda_prefix}/lib/{LIB_NAME}")
+        var conda_lib = String(t"{conda_prefix}/lib/{lib_name}")
         try:
             return OwnedDLHandle(conda_lib)
         except:
             pass
     try:
-        return OwnedDLHandle(LIB_NAME)
+        return OwnedDLHandle(lib_name)
     except err:
         raise SqliteError.library("dlopen", String(err), code=SQLITE_CANTOPEN)
 
@@ -98,6 +108,8 @@ def _db_error(
     api: _SqliteApi, db: Int, rc: c_int, operation: StaticString
 ) -> SqliteError:
     var ext_rc = api.extended_errcode(db) if db != 0 else rc
+    # SAFETY: `sqlite3_errmsg(db)` returns a non-null NUL-terminated UTF-8 string
+    # for any valid non-zero `sqlite3*` connection handle.
     var msg = String(
         unsafe_from_utf8_ptr=api.errmsg(db)
     ) if db != 0 else String(t"SQLite error code {rc}")

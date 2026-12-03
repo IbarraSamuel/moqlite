@@ -70,14 +70,7 @@ comptime SQLITE_CHECKPOINT_TRUNCATE: c_int = 3
 
 
 @fieldwise_init
-struct Null(
-    Copyable,
-    Equatable,
-    ImplicitlyCopyable,
-    Movable,
-    TrivialRegisterPassable,
-    Writable,
-):
+struct Null(Equatable, TrivialRegisterPassable, Writable):
     """Sentinel value for binding SQL `NULL` in variadic `bind_all` / `execute` calls.
     """
 
@@ -280,14 +273,7 @@ __enum CheckpointMode(Equatable, ImplicitlyCopyable, Writable):
 
 
 @fieldwise_init
-struct CheckpointResult(
-    Copyable,
-    Equatable,
-    ImplicitlyCopyable,
-    Movable,
-    TrivialRegisterPassable,
-    Writable,
-):
+struct CheckpointResult(Equatable, TrivialRegisterPassable, Writable):
     """Frame counts returned by `Database.wal_checkpoint()`."""
 
     var log_frames: Int32
@@ -295,11 +281,8 @@ struct CheckpointResult(
 
     def write_to(self, mut w: Some[Writer]):
         w.write(
-            "CheckpointResult(log_frames=",
-            self.log_frames,
-            ", checkpointed_frames=",
-            self.checkpointed_frames,
-            ")",
+            t"CheckpointResult(log_frames={self.log_frames},"
+            t" checkpointed_frames={self.checkpointed_frames})"
         )
 
 
@@ -322,7 +305,7 @@ struct OpenOptions(Copyable, Movable):
         read_only: Bool = False,
         create: Bool = True,
         uri: Bool = False,
-        thread_mode: ThreadMode = ThreadMode.default,
+        thread_mode: ThreadMode = .default,
         foreign_keys: Bool = True,
         busy_timeout_ms: Int = 5000,
         journal_mode: Optional[JournalMode] = JournalMode.wal,

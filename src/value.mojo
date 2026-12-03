@@ -38,7 +38,9 @@ __union SqlValue(Copyable, Equatable, Movable, Writable):
     @inline(.always)
     def is_null(self) -> Bool:
         """Return `True` if this value is SQL `NULL`."""
-        return self.column_type() == ColumnType.null
+        if case .null() = self:
+            return True
+        return False
 
     def as_int64(self) -> Optional[Int64]:
         """Extract the `Int64` value if this is `.integer`, else `None`."""
@@ -81,7 +83,7 @@ __union SqlValue(Copyable, Equatable, Movable, Writable):
             case .text(ref s):
                 writer.write(s)
             case .blob(ref b):
-                writer.write("BLOB(", len(b), " bytes)")
+                writer.write(t"BLOB({len(b)} bytes)")
 
 
 trait ToSql:
