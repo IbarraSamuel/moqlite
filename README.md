@@ -50,7 +50,7 @@
 
 ## Requirements
 
-- **Mojo**: `1.3.*` (from `https://prefix.dev/max-nightly`)
+- **Mojo**: `>=1.3.0,<1.4` (stable `1.3.0` from `https://prefix.dev/max`)
 - **SQLite**: `libsqlite >= 3.40` (bundled automatically when using Pixi)
 - **Platforms**: `osx-arm64` (macOS Apple Silicon) and `linux-64`
 
@@ -64,13 +64,13 @@
 
 ```toml
 [workspace]
-channels = ["https://prefix.dev/max-nightly", "https://prefix.dev/conda-forge"]
+channels = ["https://prefix.dev/max", "https://prefix.dev/conda-forge"]
 platforms = ["osx-arm64", "linux-64"]
 preview = ["pixi-build"]
 channel-priority = "disabled"
 
 [dependencies]
-mojo = "1.3.*"
+mojo = ">=1.3.0,<1.4"
 libsqlite = ">=3.40"
 moqlite = { git = "https://github.com/IbarraSamuel/moqlite.git" }
 ```
@@ -79,13 +79,13 @@ Or in `pyproject.toml`:
 
 ```toml
 [tool.pixi.workspace]
-channels = ["https://prefix.dev/max-nightly", "https://prefix.dev/conda-forge"]
+channels = ["https://prefix.dev/max", "https://prefix.dev/conda-forge"]
 platforms = ["osx-arm64", "linux-64"]
 preview = ["pixi-build"]
 channel-priority = "disabled"
 
 [tool.pixi.dependencies]
-mojo = "1.3.*"
+mojo = ">=1.3.0,<1.4"
 libsqlite = ">=3.40"
 moqlite = { git = "https://github.com/IbarraSamuel/moqlite.git" }
 ```
@@ -628,7 +628,7 @@ pixi run bench
 
 ### Why `moqlite` Is Fast
 
-1. **Cached C-ABI function table (`_SqliteApi`)**: Every `sqlite3_*` symbol is looked up once when opening the connection and invoked via direct C function pointers (`def(*a: *T) thin abi("C") -> Ret`), eliminating per-call `dlsym` + dynamic linker lock overhead.
+1. **Cached C-ABI function table (`_SqliteApi`)**: Every `sqlite3_*` symbol is looked up once when opening the connection and invoked via direct C function pointers (`def(*a: *T) thin abi(.c) -> Ret`), eliminating per-call `dlsym` + dynamic linker lock overhead.
 2. **Compile-time unrolled binding & decoding**: `bind_all(*args)` and struct reflection use `comptime for` + `reflect[T]`, emitting straight-line typed C calls with zero runtime type dispatch or boxing.
 3. **One-time column map for by-name queries**: `query_all_by_name[T]` resolves SQL column names into a stack-allocated `Array[Int, field_count]` once on the first row—making by-name decoding within ~2% of positional decoding across 50,000 rows.
 4. **In-place `MaybeUninit[T]` struct construction**: Fields are written directly into uninitialized struct storage without intermediate dictionaries, tuples, or default-construction + overwrite passes.

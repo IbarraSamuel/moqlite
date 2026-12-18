@@ -6,7 +6,7 @@ full Mojo origin tracking on every argument passed across the C ABI boundary.
 """
 
 from std.ffi import OwnedDLHandle, c_char, c_int
-from std.memory import ImmPointer, MutPointer, Pointer
+from std.memory import ImmPointer, Pointer
 from std.os import getenv
 from std.sys.info import CompilationTarget
 
@@ -19,7 +19,7 @@ struct _CSym[Ret: RegisterPassable](TrivialRegisterPassable):
     """A pre-resolved C function pointer invoked directly via C ABI (zero `dlsym`).
     """
 
-    var _ptr: ImmPointer[NoneType, ImmUntrackedOrigin]
+    var _ptr: ImmPointer[NoneType, ImmUnsafeUntrackedOrigin]
 
     @inline(.always)
     def __call__[*T: AnyType](self, *args: *T) -> Self.Ret:
@@ -27,7 +27,7 @@ struct _CSym[Ret: RegisterPassable](TrivialRegisterPassable):
         # C-ABI function matching `(*T) -> Self.Ret`, and `_SqliteApi._lib`
         # keeps the shared library loaded for the lifetime of this table.
         var fn_ptr = Pointer(to=self._ptr).unsafe_bitcast[
-            def(*a: *T) thin abi("C") -> Self.Ret
+            def(*a: *T) thin abi(.c) -> Self.Ret
         ]()[]
         return fn_ptr(*args)
 
@@ -37,7 +37,7 @@ struct _CVoidSym(TrivialRegisterPassable):
     """A pre-resolved `void`-returning C function pointer invoked directly via C ABI.
     """
 
-    var _ptr: ImmPointer[NoneType, ImmUntrackedOrigin]
+    var _ptr: ImmPointer[NoneType, ImmUnsafeUntrackedOrigin]
 
     @inline(.always)
     def __call__[*T: AnyType](self, *args: *T):
@@ -45,7 +45,7 @@ struct _CVoidSym(TrivialRegisterPassable):
         # C-ABI `void` function matching `(*T) -> None`, and `_SqliteApi._lib`
         # keeps the shared library loaded for the lifetime of this table.
         var fn_ptr = Pointer(to=self._ptr).unsafe_bitcast[
-            def(*a: *T) thin abi("C") -> None
+            def(*a: *T) thin abi(.c) -> None
         ]()[]
         fn_ptr(*args)
 
@@ -59,7 +59,7 @@ def _resolve_void(
         )
     # SAFETY: The resolved symbol address stays valid for as long as `_SqliteApi`
     # keeps `lib` alive in `self._lib`.
-    return _CVoidSym(sym.unsafe_origin_cast[ImmUntrackedOrigin]())
+    return _CVoidSym(sym.unsafe_origin_cast[ImmUnsafeUntrackedOrigin]())
 
 
 def _resolve[
@@ -71,7 +71,7 @@ def _resolve[
         )
     # SAFETY: The resolved symbol address stays valid for as long as `_SqliteApi`
     # keeps `lib` alive in `self._lib`.
-    return _CSym[Ret](sym.unsafe_origin_cast[ImmUntrackedOrigin]())
+    return _CSym[Ret](sym.unsafe_origin_cast[ImmUnsafeUntrackedOrigin]())
 
 
 def _open_sqlite_lib(
@@ -125,7 +125,7 @@ struct _SqliteApi(Movable):
     var close: _CSym[c_int]
     var close_v2: _CSym[c_int]
     var db_readonly: _CSym[c_int]
-    var errmsg: _CSym[ImmPointer[UInt8, ImmUntrackedOrigin]]
+    var errmsg: _CSym[ImmPointer[UInt8, ImmUnsafeUntrackedOrigin]]
     var errcode: _CSym[c_int]
     var extended_errcode: _CSym[c_int]
     var busy_timeout: _CSym[c_int]
@@ -147,16 +147,22 @@ struct _SqliteApi(Movable):
     var column_int64: _CSym[Int64]
     var column_double: _CSym[Float64]
     var column_bytes: _CSym[c_int]
-    var column_text: _CSym[Optional[ImmPointer[UInt8, ImmUntrackedOrigin]]]
-    var column_blob: _CSym[Optional[ImmPointer[Byte, ImmUntrackedOrigin]]]
-    var column_name: _CSym[Optional[ImmPointer[c_char, ImmUntrackedOrigin]]]
+    var column_text: _CSym[
+        Optional[ImmPointer[UInt8, ImmUnsafeUntrackedOrigin]]
+    ]
+    var column_blob: _CSym[Optional[ImmPointer[Byte, ImmUnsafeUntrackedOrigin]]]
+    var column_name: _CSym[
+        Optional[ImmPointer[c_char, ImmUnsafeUntrackedOrigin]]
+    ]
     var last_insert_rowid: _CSym[Int64]
     var changes: _CSym[c_int]
     var total_changes: _CSym[c_int]
     var get_autocommit: _CSym[c_int]
-    var libversion: _CSym[ImmPointer[UInt8, ImmUntrackedOrigin]]
+    var libversion: _CSym[ImmPointer[UInt8, ImmUnsafeUntrackedOrigin]]
     var free: _CVoidSym
-    var expanded_sql: _CSym[Optional[ImmPointer[c_char, ImmUntrackedOrigin]]]
+    var expanded_sql: _CSym[
+        Optional[ImmPointer[c_char, ImmUnsafeUntrackedOrigin]]
+    ]
     var stmt_readonly: _CSym[c_int]
     var stmt_busy: _CSym[c_int]
     var interrupt: _CVoidSym
@@ -173,7 +179,7 @@ struct _SqliteApi(Movable):
         self.close = _resolve[c_int](lib, "sqlite3_close")
         self.close_v2 = _resolve[c_int](lib, "sqlite3_close_v2")
         self.db_readonly = _resolve[c_int](lib, "sqlite3_db_readonly")
-        self.errmsg = _resolve[ImmPointer[UInt8, ImmUntrackedOrigin]](
+        self.errmsg = _resolve[ImmPointer[UInt8, ImmUnsafeUntrackedOrigin]](
             lib, "sqlite3_errmsg"
         )
         self.errcode = _resolve[c_int](lib, "sqlite3_errcode")
@@ -202,13 +208,13 @@ struct _SqliteApi(Movable):
         self.column_double = _resolve[Float64](lib, "sqlite3_column_double")
         self.column_bytes = _resolve[c_int](lib, "sqlite3_column_bytes")
         self.column_text = _resolve[
-            Optional[ImmPointer[UInt8, ImmUntrackedOrigin]]
+            Optional[ImmPointer[UInt8, ImmUnsafeUntrackedOrigin]]
         ](lib, "sqlite3_column_text")
         self.column_blob = _resolve[
-            Optional[ImmPointer[Byte, ImmUntrackedOrigin]]
+            Optional[ImmPointer[Byte, ImmUnsafeUntrackedOrigin]]
         ](lib, "sqlite3_column_blob")
         self.column_name = _resolve[
-            Optional[ImmPointer[c_char, ImmUntrackedOrigin]]
+            Optional[ImmPointer[c_char, ImmUnsafeUntrackedOrigin]]
         ](lib, "sqlite3_column_name")
         self.last_insert_rowid = _resolve[Int64](
             lib, "sqlite3_last_insert_rowid"
@@ -216,12 +222,12 @@ struct _SqliteApi(Movable):
         self.changes = _resolve[c_int](lib, "sqlite3_changes")
         self.total_changes = _resolve[c_int](lib, "sqlite3_total_changes")
         self.get_autocommit = _resolve[c_int](lib, "sqlite3_get_autocommit")
-        self.libversion = _resolve[ImmPointer[UInt8, ImmUntrackedOrigin]](
+        self.libversion = _resolve[ImmPointer[UInt8, ImmUnsafeUntrackedOrigin]](
             lib, "sqlite3_libversion"
         )
         self.free = _resolve_void(lib, "sqlite3_free")
         self.expanded_sql = _resolve[
-            Optional[ImmPointer[c_char, ImmUntrackedOrigin]]
+            Optional[ImmPointer[c_char, ImmUnsafeUntrackedOrigin]]
         ](lib, "sqlite3_expanded_sql")
         self.stmt_readonly = _resolve[c_int](lib, "sqlite3_stmt_readonly")
         self.stmt_busy = _resolve[c_int](lib, "sqlite3_stmt_busy")

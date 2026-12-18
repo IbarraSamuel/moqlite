@@ -251,6 +251,61 @@ def test_empty_string_empty_blob_and_span_binding() raises:
     assert_true(st.column_is_null(1))
     assert_false(st.step())
 
+    # Bind literal None, NoneType(), bare Int literal, empty StringSpan, ImmSpan[Byte, _],
+    # and all supported signed/unsigned/float numeric types.
+    db.exec(
+        "CREATE TABLE lits ("
+        " i INTEGER, i32 INTEGER, i16 INTEGER, i8 INTEGER,"
+        " u INTEGER, u64 INTEGER, u32 INTEGER, u16 INTEGER, u8 INTEGER,"
+        " f32 REAL, n1 TEXT, n2 TEXT, empty_sp TEXT, imm_b BLOB"
+        ");"
+    )
+    var empty_s = String("")
+    var empty_view = StringSpan(empty_s)
+    var raw_imm: List[Byte] = [Byte(0x11), Byte(0x22)]
+    var imm_blob: ImmSpan[Byte, _] = Span(raw_imm)
+    _ = db.execute(
+        "INSERT INTO lits VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        42,
+        Int32(-123456),
+        Int16(-32000),
+        Int8(-120),
+        UInt(42),
+        UInt64(9_000_000_000),
+        UInt32(123456),
+        UInt16(65000),
+        UInt8(250),
+        Float32(2.5),
+        None,
+        NoneType(),
+        empty_view,
+        imm_blob,
+    )
+    _ = empty_s^
+    _ = raw_imm^
+
+    assert_equal(db.query_scalar[Int]("SELECT i FROM lits"), 42)
+    assert_equal(db.query_scalar[Int32]("SELECT i32 FROM lits"), Int32(-123456))
+    assert_equal(db.query_scalar[Int16]("SELECT i16 FROM lits"), Int16(-32000))
+    assert_equal(db.query_scalar[Int8]("SELECT i8 FROM lits"), Int8(-120))
+    assert_equal(db.query_scalar[UInt]("SELECT u FROM lits"), UInt(42))
+    assert_equal(
+        db.query_scalar[UInt64]("SELECT u64 FROM lits"), UInt64(9_000_000_000)
+    )
+    assert_equal(
+        db.query_scalar[UInt32]("SELECT u32 FROM lits"), UInt32(123456)
+    )
+    assert_equal(db.query_scalar[UInt16]("SELECT u16 FROM lits"), UInt16(65000))
+    assert_equal(db.query_scalar[UInt8]("SELECT u8 FROM lits"), UInt8(250))
+    assert_equal(db.query_scalar[Float32]("SELECT f32 FROM lits"), Float32(2.5))
+    assert_false(Bool(db.query_scalar[Optional[String]]("SELECT n1 FROM lits")))
+    assert_false(Bool(db.query_scalar[Optional[String]]("SELECT n2 FROM lits")))
+    assert_equal(db.query_scalar[String]("SELECT empty_sp FROM lits"), "")
+    var decoded_imm = db.query_scalar[List[Byte]]("SELECT imm_b FROM lits")
+    assert_equal(len(decoded_imm), 2)
+    assert_equal(decoded_imm[0], Byte(0x11))
+    assert_equal(decoded_imm[1], Byte(0x22))
+
 
 def test_uri_readonly_thread_mode_and_explicit_close() raises:
     var db_path = String("/tmp/moqlite_phase1_uri_test.db")

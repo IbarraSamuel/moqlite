@@ -1,9 +1,7 @@
 """RAII `Statement` wrapper with cached C-ABI calls, variadic binding, and row/struct iterators."""
 
-from std.builtin.enum_like import EnumLike
+from std.builtin._enum import EnumLike, __TupleLike
 from std.builtin.rebind import downcast
-from std.builtin.tuple import __TupleLike
-from std.builtin.variadics import TypeList
 from std.collections import Array, ImmSpan, List, Span
 from std.ffi import CStringSpan, c_int
 from std.memory import ImmPointer, MutPointer, Pointer, unsafe_memcpy
@@ -42,13 +40,15 @@ struct _ZeroCopyStringGrabber(Writer):
     """Extracts a byte span from `StringSpan`/`StringLiteral` without heap allocation.
     """
 
-    var bytes: ImmSpan[Byte, ImmUntrackedOrigin]
+    var bytes: ImmSpan[Byte, ImmUnsafeUntrackedOrigin]
 
     @inline(.always)
     def __init__(out self):
         # SAFETY: Zero-length span never dereferences the dangling pointer.
-        self.bytes = ImmSpan[Byte, ImmUntrackedOrigin](
-            unsafe_ptr=ImmPointer[Byte, ImmUntrackedOrigin].unsafe_dangling(),
+        self.bytes = ImmSpan[Byte, ImmUnsafeUntrackedOrigin](
+            unsafe_ptr=ImmPointer[
+                Byte, ImmUnsafeUntrackedOrigin
+            ].unsafe_dangling(),
             length=0,
         )
 
@@ -57,8 +57,10 @@ struct _ZeroCopyStringGrabber(Writer):
         var b = string.as_bytes()
         # SAFETY: `self.bytes` is only consumed within the caller's `bind()`
         # frame while the source string reference remains live.
-        self.bytes = ImmSpan[Byte, ImmUntrackedOrigin](
-            unsafe_ptr=b.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin](),
+        self.bytes = ImmSpan[Byte, ImmUnsafeUntrackedOrigin](
+            unsafe_ptr=b.unsafe_ptr().unsafe_origin_cast[
+                ImmUnsafeUntrackedOrigin
+            ](),
             length=len(b),
         )
 
@@ -236,8 +238,8 @@ struct Statement[origin: ImmOrigin](Movable):
             # SAFETY: `sqlite3_expanded_sql` returns a heap-allocated
             # NUL-terminated UTF-8 string freed immediately via `sqlite3_free`.
             var s = String(
-                StringSpan[ImmUntrackedOrigin](
-                    unsafe_from_utf8=CStringSpan[ImmUntrackedOrigin](
+                StringSpan[ImmUnsafeUntrackedOrigin](
+                    unsafe_from_utf8=CStringSpan[ImmUnsafeUntrackedOrigin](
                         unsafe_from_ptr=ptr
                     )
                 )
@@ -532,7 +534,7 @@ struct Statement[origin: ImmOrigin](Movable):
                 self.unsafe_bind_text_static(index, rebind[StaticString](val))
             case == List[Byte]:
                 self.bind_blob(index, Span(rebind[List[Byte]](val)))
-            case == Null | == NoneType:
+            case == Null | == NoneType | == type_of(None):
                 self.bind_null(index)
             case == SqlValue:
                 ref sv = rebind[SqlValue](val)
@@ -562,19 +564,23 @@ struct Statement[origin: ImmOrigin](Movable):
                     rebind[downcast[T, Writable]](val).write_to(grab)
                     self.bind_text(index, grab.bytes)
                 elif bname == "Span":
-                    comptime assert r.field_count() > 0
-                    comptime FieldT0 = r.field_types()[0]
-                    comptime assert (
-                        "SIMD[DType.uint8, 1]" in reflect[FieldT0].name()
-                    ), (
+                    comptime assert conforms_to(T, IterableOwned), (
+                        t"moqlite: only generic-address-space Span[Byte] is"
+                        t" supported for BLOB binding, got '{r.name()}'"
+                    )
+                    comptime ElemT = downcast[
+                        T, IterableOwned
+                    ].IteratorOwnedType.Element
+                    comptime assert ElemT == Byte, (
                         t"moqlite: only Span[Byte] is supported for BLOB"
                         t" binding, got '{r.name()}'"
                     )
-                    # SAFETY: `T` is verified above to be `Span[Byte, ...]`,
-                    # which has identical layout to `ImmSpan[Byte, ImmUntrackedOrigin]`,
-                    # and `bind_blob` copies the bytes before returning.
+                    # SAFETY: `T` is verified above to be generic-address-space
+                    # `Span[Byte, ...]`, which has identical layout to
+                    # `ImmSpan[Byte, ImmUnsafeUntrackedOrigin]`, and `bind_blob`
+                    # copies the bytes before returning.
                     var sp = Pointer(to=val).unsafe_bitcast[
-                        ImmSpan[Byte, ImmUntrackedOrigin]
+                        ImmSpan[Byte, ImmUnsafeUntrackedOrigin]
                     ]()[]
                     self.bind_blob(index, sp)
                 elif bname == "Optional":

@@ -1,8 +1,7 @@
 """Lightweight `Row` view and compile-time reflection row-to-struct decoding."""
 
-from std.builtin.enum_like import EnumLike
+from std.builtin._enum import EnumLike, __TupleLike
 from std.builtin.rebind import downcast
-from std.builtin.tuple import __TupleLike
 from std.builtin.variadics import TypeList
 from std.collections import Array, ImmSpan, List
 from std.ffi import CStringSpan, c_int
@@ -141,13 +140,13 @@ def _decode_sql_value(api: _SqliteApi, stmt: Int, col: Int) -> SqlValue:
         case .float:
             return SqlValue.float(api.column_double(stmt, c_int(col)))
         case .text:
-            var b = _col_bytes[ImmUntrackedOrigin](api, stmt, col)
+            var b = _col_bytes[ImmUnsafeUntrackedOrigin](api, stmt, col)
             if len(b) == 0:
                 return SqlValue.text(String(""))
             # SAFETY: `sqlite3_column_text` returns valid UTF-8 bytes.
             return SqlValue.text(String(StringSpan(unsafe_from_utf8=b)))
         case .blob:
-            var b = _col_blob_bytes[ImmUntrackedOrigin](api, stmt, col)
+            var b = _col_blob_bytes[ImmUnsafeUntrackedOrigin](api, stmt, col)
             return SqlValue.blob(_copy_blob(b))
         case .null:
             return SqlValue.null()
@@ -220,7 +219,7 @@ def _decode_column[
         case == Float32:
             return rebind_var[T](Float32(api.column_double(stmt, c_int(col))))
         case == String:
-            var b = _col_bytes[ImmUntrackedOrigin](api, stmt, col)
+            var b = _col_bytes[ImmUnsafeUntrackedOrigin](api, stmt, col)
             if len(b) == 0:
                 var empty = String("")
                 return rebind_var[T](empty^)
@@ -228,7 +227,7 @@ def _decode_column[
             var s = String(StringSpan(unsafe_from_utf8=b))
             return rebind_var[T](s^)
         case == List[Byte]:
-            var b = _col_blob_bytes[ImmUntrackedOrigin](api, stmt, col)
+            var b = _col_blob_bytes[ImmUnsafeUntrackedOrigin](api, stmt, col)
             var out = _copy_blob(b)
             return rebind_var[T](out^)
         case _:
@@ -377,20 +376,20 @@ def _resolve_struct_column_map[
     comptime nfields = r.field_count()
     var col_count = Int(api.column_count(stmt))
 
-    var names = List[StringSpan[ImmUntrackedOrigin]](capacity=col_count)
+    var names = List[StringSpan[ImmUnsafeUntrackedOrigin]](capacity=col_count)
     for c in range(col_count):
         if case .some(p) = api.column_name(stmt, c_int(c)):
             # SAFETY: `sqlite3_column_name` returns a NUL-terminated UTF-8
             # string valid until the statement is finalized.
             names.append(
-                StringSpan[ImmUntrackedOrigin](
-                    unsafe_from_utf8=CStringSpan[ImmUntrackedOrigin](
+                StringSpan[ImmUnsafeUntrackedOrigin](
+                    unsafe_from_utf8=CStringSpan[ImmUnsafeUntrackedOrigin](
                         unsafe_from_ptr=p
                     )
                 )
             )
         else:
-            names.append(StringSpan[ImmUntrackedOrigin]())
+            names.append(StringSpan[ImmUnsafeUntrackedOrigin]())
 
     var mapping = Array[Int, nfields](fill=-1)
     comptime for fi in range(nfields):

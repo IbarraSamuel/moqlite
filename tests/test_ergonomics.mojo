@@ -630,6 +630,23 @@ def test_sql_value_custom_traits_and_tuple_decoding() raises:
             "SELECT id, role FROM accounts WHERE id = ?", Int64(1)
         )
 
+    # Trivial Tuple[Int64, Float64] decoding + partial Tuple teardown on NULL
+    var triv_tup = db.query_one[Tuple[Int64, Float64]]("SELECT 123, 4.5")
+    assert_equal(triv_tup[0], Int64(123))
+    assert_equal(triv_tup[1], 4.5)
+
+    var caught_tup_null = False
+    try:
+        _ = db.query_one[Tuple[String, String]](
+            "SELECT ?, ?",
+            "a-heap-allocated-string-longer-than-inline-sso-capacity-for-teardown",
+            None,
+        )
+    except err:
+        caught_tup_null = True
+        assert_equal(err.code, Int32(SQLITE_MISMATCH))
+    assert_true(caught_tup_null)
+
 
 def test_move_only_struct_and_accesses_contracts() raises:
     var db = Database.open_in_memory()

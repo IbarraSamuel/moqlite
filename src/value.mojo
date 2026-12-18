@@ -6,7 +6,7 @@ from .constants import ColumnType
 from .error import SqliteError
 
 
-__union SqlValue(Copyable, Equatable, Movable, Writable):
+union SqlValue(Copyable, Equatable, Writable):
     """Dynamic SQLite value representing any of the 5 SQLite storage classes.
 
     Can be bound directly via `bind`/`bind_all`/`execute`, read dynamically via
