@@ -343,6 +343,8 @@ def code_segments(text: str):
                 elif text[i + 1] == "\\n":
                     lineno += 1
                     i += 2
+                elif is_template and text[i + 1] in ("{", "}"):
+                    i += 1
                 else:
                     i += 2
                 continue
@@ -391,7 +393,8 @@ def code_segments(text: str):
                     if nl == -1:
                         i = n
                         break
-                    buf.append(" ")
+                    if buf and not buf[-1].isspace():
+                        buf.append(" ")
                     i = nl + 1
                     lineno += 1
                     continue
