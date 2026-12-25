@@ -5,6 +5,7 @@ from ._compat import (
     TypeList,
     __TupleLike,
     downcast,
+    is_stdlib_string_literal,
     optional_payload_ref,
 )
 from std.collections import Array, ImmSpan, List, Span
@@ -55,8 +56,7 @@ def _is_byte_span[T: AnyType]() -> Bool:
 
 
 struct _ZeroCopyStringGrabber(Writer):
-    """Extracts a byte span from `StringSpan`/`StringLiteral` without heap allocation.
-    """
+    """Extracts a byte span from `StringLiteral` without heap allocation."""
 
     var bytes: ImmSpan[Byte, ImmUntrackedOrigin]
 
@@ -512,7 +512,6 @@ struct Statement[origin: ImmOrigin](Movable):
         """Bind any supported Mojo value to 1-based parameter `index` at compile time (zero boxing).
         """
         comptime r = reflect[T]
-        comptime bname = r.base_name()
 
         comptime match T:
             case == Int64:
@@ -543,9 +542,17 @@ struct Statement[origin: ImmOrigin](Movable):
                 self.bind_float64(index, Float64(rebind[Float32](val)))
             case == String:
                 self.bind_text(index, rebind[String](val).as_bytes())
-            case == StaticString:
-                # SAFETY: `StaticString` points to immortal static storage.
-                self.unsafe_bind_text_static(index, rebind[StaticString](val))
+            case == StringSpan[ImmAnyOrigin]:
+                # SAFETY: `T` is verified to be stdlib `StringSpan[...]`
+                # (including `StaticString`); `rebind` erases only the
+                # compile-time origin parameter and `bind_text` copies the
+                # bytes synchronously via `SQLITE_TRANSIENT` before returning.
+                # `case == StaticString:` is intentionally avoided because Mojo
+                # 1.3.0 erases origins in type equality, which would route
+                # non-static `StringSpan` values into `SQLITE_STATIC` (UAF).
+                self.bind_text(
+                    index, rebind[StringSpan[ImmAnyOrigin]](val).as_bytes()
+                )
             case == List[Byte]:
                 self.bind_blob(index, Span(rebind[List[Byte]](val)))
             case == Span[Byte, MutAnyOrigin]:
@@ -576,19 +583,15 @@ struct Statement[origin: ImmOrigin](Movable):
                     case .blob(ref b):
                         self.bind_blob(index, Span(b))
             case _:
-                comptime if bname == "StringLiteral":
+                comptime if is_stdlib_string_literal[T]():
                     comptime assert conforms_to(T, Writable)
                     var grab = _ZeroCopyStringGrabber()
                     rebind[downcast[T, Writable]](val).write_to(grab)
-                    # SAFETY: `StringLiteral` points to immortal static UTF-8 storage.
+                    # SAFETY: `T` is verified to be stdlib `StringLiteral`,
+                    # which points to immortal static UTF-8 storage.
                     self.unsafe_bind_text_static(
                         index, StringSpan(unsafe_from_utf8=grab.bytes)
                     )
-                elif bname == "StringSpan":
-                    comptime assert conforms_to(T, Writable)
-                    var grab = _ZeroCopyStringGrabber()
-                    rebind[downcast[T, Writable]](val).write_to(grab)
-                    self.bind_text(index, grab.bytes)
                 elif _is_stdlib_span[T]():
                     comptime assert _is_byte_span[T](), (
                         t"moqlite: only Span[Byte] is supported for BLOB"
@@ -598,13 +601,15 @@ struct Statement[origin: ImmOrigin](Movable):
                         t"moqlite: only generic-address-space Span[Byte] is"
                         t" supported for BLOB binding, got '{r.name()}'"
                     )
-                elif bname == "Optional":
+                elif r.name().startswith("std.collections.optional.Optional["):
                     comptime assert conforms_to(T, Boolable & EnumLike)
                     ref opt = rebind[downcast[T, Boolable & EnumLike]](val)
                     if not Bool(opt):
                         self.bind_null(index)
                     else:
-                        # SAFETY: `Bool(opt)` is `True`, so discriminant 1 (`some`) is active.
+                        # SAFETY: `T` is verified to be stdlib `Optional[...]`
+                        # and `Bool(opt)` is `True`, so discriminant 1 (`some`)
+                        # is active.
                         ref pt = optional_payload_ref(opt)
                         comptime assert conforms_to(type_of(pt), __TupleLike)
                         self.bind(index, pt[0])

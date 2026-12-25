@@ -80,3 +80,17 @@ def atomic_cas_acq_rel_uint(
     return slot[].compare_exchange[
         success_ordering=.acquire_release, failure_ordering=.acquire
     ](expected, desired)
+
+
+@inline(.always)
+def is_stdlib_string_literal[T: AnyType]() -> Bool:
+    """Return True if `T` is stdlib `StringLiteral[...]`.
+
+    Lives in `_compat` because it references the `std.builtin.*` module path,
+    which `pixi run test-compat-audit` isolates to `src/_compat/`.
+    """
+    return (
+        reflect[T]
+        .name()
+        .startswith("std.builtin.string_literal.StringLiteral[")
+    )
