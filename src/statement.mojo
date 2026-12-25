@@ -41,9 +41,12 @@ from .row import (
 from .value import SqlValue, ToSql
 
 
+def _is_stdlib_span[T: AnyType]() -> Bool:
+    return reflect[T].name().startswith("std.collections.span.Span[")
+
+
 def _is_byte_span[T: AnyType]() -> Bool:
-    comptime r = reflect[T]
-    comptime if r.base_name() == "Span" or r.base_name() == "ImmSpan":
+    comptime if _is_stdlib_span[T]():
         comptime if conforms_to(T, Iterable):
             comptime IterT = downcast[T, Iterable].IteratorType[ImmAnyOrigin]
             comptime if conforms_to(IterT, Iterator):
@@ -545,6 +548,18 @@ struct Statement[origin: ImmOrigin](Movable):
                 self.unsafe_bind_text_static(index, rebind[StaticString](val))
             case == List[Byte]:
                 self.bind_blob(index, Span(rebind[List[Byte]](val)))
+            case == Span[Byte, MutAnyOrigin]:
+                # SAFETY: `T` is verified to be stdlib `Span[Byte, ...]`
+                # (generic address space); `rebind` erases only the
+                # compile-time origin parameter and `bind_blob` copies the
+                # bytes synchronously via `SQLITE_TRANSIENT` before returning.
+                self.bind_blob(index, rebind[Span[Byte, MutAnyOrigin]](val))
+            case == ImmSpan[Byte, ImmAnyOrigin]:
+                # SAFETY: `T` is verified to be stdlib `ImmSpan[Byte, ...]`
+                # (generic address space); `rebind` erases only the
+                # compile-time origin parameter and `bind_blob` copies the
+                # bytes synchronously via `SQLITE_TRANSIENT` before returning.
+                self.bind_blob(index, rebind[ImmSpan[Byte, ImmAnyOrigin]](val))
             case == Null | == NoneType:
                 self.bind_null(index)
             case == SqlValue:
@@ -574,19 +589,15 @@ struct Statement[origin: ImmOrigin](Movable):
                     var grab = _ZeroCopyStringGrabber()
                     rebind[downcast[T, Writable]](val).write_to(grab)
                     self.bind_text(index, grab.bytes)
-                elif bname == "Span" or bname == "ImmSpan":
+                elif _is_stdlib_span[T]():
                     comptime assert _is_byte_span[T](), (
                         t"moqlite: only Span[Byte] is supported for BLOB"
                         t" binding, got '{r.name()}'"
                     )
-                    comptime assert r.field_count() == 2
-                    # SAFETY: `T` is verified above to be `Span[Byte, ...]`,
-                    # which has identical layout to `ImmSpan[Byte, ImmUntrackedOrigin]`,
-                    # and `bind_blob` copies the bytes before returning.
-                    var sp = Pointer(to=val).unsafe_bitcast[
-                        ImmSpan[Byte, ImmUntrackedOrigin]
-                    ]()[]
-                    self.bind_blob(index, sp)
+                    comptime assert False, (
+                        t"moqlite: only generic-address-space Span[Byte] is"
+                        t" supported for BLOB binding, got '{r.name()}'"
+                    )
                 elif bname == "Optional":
                     comptime assert conforms_to(T, Boolable & EnumLike)
                     ref opt = rebind[downcast[T, Boolable & EnumLike]](val)
