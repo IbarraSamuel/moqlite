@@ -42,7 +42,7 @@ Release tagging (`v1.3.0`) follows pull request merge. This release migrates `mo
   - `Transaction.__deinit__` checks `get_autocommit == 0` before running `ROLLBACK;` so error state after auto-rollback is preserved (`2be2bdc`).
   - `query_opt*` and `query_one*` always `reset()` statements via `try`/`finally`, preventing leaked busy read locks (`2be2bdc`).
   - `backup_to` finishes the backup handle before reading error state (`e4448bb`).
-  - `_has_trailing_sql` rejects unterminated `/*` block comments and handles lone trailing semicolons cleanly (`2be2bdc`).
+  - `_check_trailing_sql` rejects unterminated `/*` block comments and handles lone trailing semicolons cleanly (`2be2bdc`).
   - Low-level column accessors clamp out-of-range indices safely (`59ae46c`).
   - `moqlite_perno` fixes close race ordering, immutable closure `Database` access, `acq_rel` refcount ordering, SQLite NUL truncation, last-wins URI mode, and `file:` URI decoding rules (`2c1e28e`, `2f148b7`).
 

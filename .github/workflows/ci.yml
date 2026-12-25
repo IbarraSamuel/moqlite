@@ -130,6 +130,7 @@ jobs:
           import io
           import json
           import pathlib
+          import posixpath
           import re
           import subprocess
           import sys
@@ -138,13 +139,36 @@ jobs:
           import zipfile
 
           dist_dir = pathlib.Path(sys.argv[1])
-          expected_ver = tomllib.loads(pathlib.Path("pixi.toml").read_text(encoding="utf-8"))["package"]["version"]
-          all_conda = sorted(dist_dir.rglob("*.conda"))
+          root_toml = tomllib.loads(pathlib.Path("pixi.toml").read_text(encoding="utf-8"))
+          comp_toml = tomllib.loads(pathlib.Path("moqlite_perno/pixi.toml").read_text(encoding="utf-8"))
+          manifest_versions = {
+              "pixi.toml:workspace.version": root_toml["workspace"]["version"],
+              "pixi.toml:package.version": root_toml["package"]["version"],
+              "moqlite_perno/pixi.toml:workspace.version": comp_toml["workspace"]["version"],
+              "moqlite_perno/pixi.toml:package.version": comp_toml["package"]["version"],
+          }
+          for label, v in manifest_versions.items():
+              if not isinstance(v, str):
+                  raise SystemExit(f"{label} must be a string, got {type(v).__name__}")
+          if len(set(manifest_versions.values())) != 1:
+              raise SystemExit(f"Version mismatch across pixi manifests: {manifest_versions}")
+          expected_ver = root_toml["package"]["version"]
+
+          CORE_NAME_RE = re.compile(rf"^moqlite-{re.escape(expected_ver)}-[A-Za-z0-9_.+]+\.conda$")
+          COMP_NAME_RE = re.compile(rf"^moqlite-perno-{re.escape(expected_ver)}-[A-Za-z0-9_.+]+\.conda$")
+          BUILD_RE = re.compile(r"^[A-Za-z0-9_.]+$")
+          ALLOWED_SUBDIRS = {"linux-64", "linux-aarch64", "osx-arm64"}
+          MOJO_COMPILER_RE = re.compile(r"^mojo-compiler ==1\.3\.0(?: release)?$")
+          LIBSQLITE_RE = re.compile(r"^libsqlite >=3\.40(?:\.0)?$")
+          MOQLITE_DEP_RE = re.compile(rf"^moqlite =={re.escape(expected_ver)}$")
+          PERNO_DEP_RE = re.compile(r"^perno >=1\.3\.0,<1\.4$")
+
+          all_conda = sorted(p for p in dist_dir.rglob("*.conda") if p.is_file())
           if not all_conda:
               raise SystemExit(f"No .conda archives found under {dist_dir}")
 
-          comp = [p for p in all_conda if p.name.startswith("moqlite-perno-")]
-          core = [p for p in all_conda if p.name.startswith("moqlite-") and not p.name.startswith("moqlite-perno-")]
+          comp = [p for p in all_conda if COMP_NAME_RE.fullmatch(p.name)]
+          core = [p for p in all_conda if CORE_NAME_RE.fullmatch(p.name)]
           other = [p for p in all_conda if p not in comp and p not in core]
           if other:
               raise SystemExit(f"Unexpected .conda archives: {[str(p) for p in other]}")
@@ -169,95 +193,178 @@ jobs:
           def dep_name(spec: str) -> str:
               return re.split(r"[\s<>=!~]", spec.strip(), maxsplit=1)[0].lower()
 
+          def validate_rel_path(raw: str, label: str, *, allow_dir_trailing_slash: bool = False) -> str:
+              if not isinstance(raw, str) or not raw:
+                  raise SystemExit(f"{label}: empty or non-string path: {raw!r}")
+              if "\x00" in raw or "\\" in raw:
+                  raise SystemExit(f"{label}: forbidden NUL or backslash in path: {raw!r}")
+              if raw.startswith("/") or "//" in raw:
+                  raise SystemExit(f"{label}: unsafe path: {raw!r}")
+              check = raw[:-1] if allow_dir_trailing_slash and raw.endswith("/") else raw
+              while check.startswith("./"):
+                  check = check[2:]
+              if not check or ".." in check.split("/"):
+                  raise SystemExit(f"{label}: invalid or traversing path: {raw!r}")
+              norm = posixpath.normpath(check)
+              if norm in ("", ".") or norm.startswith("/") or ".." in norm.split("/"):
+                  raise SystemExit(f"{label}: normalized path invalid: {raw!r} -> {norm!r}")
+              return norm
+
+          def read_tar_entries(tar_bytes: bytes, label: str) -> tuple[dict[str, tuple[tarfile.TarInfo, bytes]], list[str]]:
+              files: dict[str, tuple[tarfile.TarInfo, bytes]] = {}
+              dirs: list[str] = []
+              seen: set[str] = set()
+              with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
+                  for m in tf.getmembers():
+                      if not (m.isreg() or m.isdir()):
+                          raise SystemExit(f"{label}: non-regular tar entry not allowed: {m.name!r} (type={m.type!r})")
+                      norm = validate_rel_path(m.name, label, allow_dir_trailing_slash=m.isdir())
+                      if norm in seen:
+                          raise SystemExit(f"{label}: duplicate tar member: {norm!r} (raw={m.name!r})")
+                      seen.add(norm)
+                      if m.isdir():
+                          dirs.append(norm)
+                      else:
+                          extracted = tf.extractfile(m)
+                          if extracted is None:
+                              raise SystemExit(f"{label}: unreadable regular tar member: {m.name!r}")
+                          files[norm] = (m, extracted.read())
+              return files, dirs
+
           def inspect_archive(path: pathlib.Path, expected_name: str, is_core: bool) -> None:
+              stem = path.name.removesuffix(".conda")
+              expected_info = f"info-{stem}.tar.zst"
+              expected_pkg = f"pkg-{stem}.tar.zst"
               with zipfile.ZipFile(path) as zf:
-                  names = zf.namelist()
-                  info_members = [n for n in names if n.startswith("info-") and n.endswith(".tar.zst")]
-                  pkg_members = [n for n in names if n.startswith("pkg-") and n.endswith(".tar.zst")]
-                  if len(info_members) != 1 or len(pkg_members) != 1:
-                      raise SystemExit(
-                          f"{path.name}: expected 1 info-*.tar.zst and 1 pkg-*.tar.zst, got "
-                          f"info={info_members} pkg={pkg_members}"
-                      )
-                  info_tar = zstd_decompress(zf.read(info_members[0]), f"{path.name}:{info_members[0]}")
-                  pkg_tar = zstd_decompress(zf.read(pkg_members[0]), f"{path.name}:{pkg_members[0]}")
+                  names = [zi.filename for zi in zf.infolist()]
+                  if len(names) != len(set(names)):
+                      raise SystemExit(f"{path.name}: duplicate zip member names: {names}")
+                  expected_zip = {"metadata.json", expected_info, expected_pkg}
+                  if set(names) != expected_zip:
+                      raise SystemExit(f"{path.name}: expected zip members {sorted(expected_zip)}, got {sorted(names)}")
+                  meta_doc = json.loads(zf.read("metadata.json").decode("utf-8"))
+                  if not isinstance(meta_doc, dict) or meta_doc.get("conda_pkg_format_version") != 2:
+                      raise SystemExit(f"{path.name}: invalid metadata.json: {meta_doc!r}")
+                  info_tar = zstd_decompress(zf.read(expected_info), f"{path.name}:{expected_info}")
+                  pkg_tar = zstd_decompress(zf.read(expected_pkg), f"{path.name}:{expected_pkg}")
 
-              with tarfile.open(fileobj=io.BytesIO(info_tar), mode="r:") as tf:
-                  members = {m.name.removeprefix("./"): m for m in tf.getmembers()}
-                  for req in ("info/index.json", "info/paths.json"):
-                      if req not in members:
-                          raise SystemExit(f"{path.name}: missing {req} in info archive")
-                  idx = json.loads(tf.extractfile(members["info/index.json"]).read().decode("utf-8"))
-                  paths_doc = json.loads(tf.extractfile(members["info/paths.json"]).read().decode("utf-8"))
-                  paths_files = [entry["_path"] for entry in paths_doc.get("paths", [])]
+              info_files, info_dirs = read_tar_entries(info_tar, f"{path.name}:info")
+              pkg_files, pkg_dirs = read_tar_entries(pkg_tar, f"{path.name}:pkg")
 
-              with tarfile.open(fileobj=io.BytesIO(pkg_tar), mode="r:") as tf:
-                  payload_files = [m.name.removeprefix("./") for m in tf.getmembers() if m.name.removeprefix("./")]
+              for req in ("info/index.json", "info/paths.json", "info/about.json", "info/licenses/LICENSE"):
+                  if req not in info_files:
+                      raise SystemExit(f"{path.name}: missing required regular file {req} in info archive")
+              if not info_files["info/licenses/LICENSE"][1]:
+                  raise SystemExit(f"{path.name}: info/licenses/LICENSE is empty")
+              for d in info_dirs + list(info_files) + pkg_dirs:
+                  dl = d.lower()
+                  if "crashdb" in dl or dl.endswith("settings.dat"):
+                      raise SystemExit(f"{path.name}: unexpected crashdb artifact: {d}")
+
+              idx = json.loads(info_files["info/index.json"][1].decode("utf-8"))
+              paths_doc = json.loads(info_files["info/paths.json"][1].decode("utf-8"))
+              about_doc = json.loads(info_files["info/about.json"][1].decode("utf-8"))
+              if not isinstance(idx, dict) or not isinstance(paths_doc, dict) or not isinstance(about_doc, dict):
+                  raise SystemExit(f"{path.name}: index.json, paths.json, and about.json must be JSON objects")
+
+              raw_paths = paths_doc.get("paths")
+              if not isinstance(raw_paths, list):
+                  raise SystemExit(f"{path.name}: paths.json missing 'paths' list")
+              paths_files: list[str] = []
+              seen_paths: set[str] = set()
+              for entry in raw_paths:
+                  if not isinstance(entry, dict):
+                      raise SystemExit(f"{path.name}: invalid paths.json entry: {entry!r}")
+                  if entry.get("path_type") == "softlink":
+                      raise SystemExit(f"{path.name}: softlink entry not allowed in paths.json: {entry!r}")
+                  norm = validate_rel_path(entry.get("_path"), f"{path.name}:paths.json")
+                  if norm in seen_paths:
+                      raise SystemExit(f"{path.name}: duplicate _path in paths.json: {norm!r}")
+                  seen_paths.add(norm)
+                  paths_files.append(norm)
+
+              payload_files = sorted(pkg_files)
+              if set(paths_files) != set(payload_files):
+                  raise SystemExit(
+                      f"{path.name}: paths.json ({sorted(paths_files)}) does not match pkg payload ({payload_files})"
+                  )
 
               if idx.get("name") != expected_name:
                   raise SystemExit(f"{path.name}: expected name {expected_name!r}, got {idx.get('name')!r}")
               if idx.get("version") != expected_ver:
                   raise SystemExit(f"{path.name}: expected version {expected_ver!r}, got {idx.get('version')!r}")
+              build = idx.get("build")
+              if not isinstance(build, str) or not BUILD_RE.fullmatch(build):
+                  raise SystemExit(f"{path.name}: invalid build string in index.json: {build!r}")
+              expected_fname = f"{expected_name}-{expected_ver}-{build}.conda"
+              if path.name != expected_fname:
+                  raise SystemExit(f"{path.name}: filename does not match index.json ({expected_fname})")
+              if idx.get("subdir") not in ALLOWED_SUBDIRS:
+                  raise SystemExit(f"{path.name}: unexpected subdir {idx.get('subdir')!r}")
 
               allowed_test_mojo = (
                   {"etc/conda/test-files/moqlite/0/tests/test_mojoc_consumer.mojo"}
                   if is_core
                   else {"etc/conda/test-files/moqlite-perno/0/tests/test_mojoc_perno_consumer.mojo"}
               )
-              all_files = [("paths.json", paths_files), ("payload", payload_files)]
               target_mojoc = "lib/mojo/moqlite.mojoc" if is_core else "lib/mojo/moqlite_perno.mojoc"
-              for src_label, flist in all_files:
+              forbidden_files = (
+                  ("lib/mojo/perno.mojoc", "lib/mojo/moqlite_perno.mojoc")
+                  if is_core
+                  else ("lib/mojo/moqlite.mojoc", "lib/mojo/perno.mojoc")
+              )
+              for src_label, flist in (("paths.json", paths_files), ("payload", payload_files)):
                   if target_mojoc not in flist:
                       raise SystemExit(f"{path.name} ({src_label}): missing {target_mojoc}")
                   for f in flist:
-                      if f.endswith(".mojo") and f not in allowed_test_mojo:
+                      fl = f.lower()
+                      if fl.endswith(".mojo") and f not in allowed_test_mojo:
                           raise SystemExit(f"{path.name} ({src_label}): unexpected .mojo source file: {f}")
-                      if "crashdb" in f or f.endswith("settings.dat"):
+                      if "crashdb" in fl or fl.endswith("settings.dat"):
                           raise SystemExit(f"{path.name} ({src_label}): unexpected crashdb artifact: {f}")
-                  if is_core:
-                      for forbidden in ("lib/mojo/perno.mojoc", "lib/mojo/moqlite_perno.mojoc"):
-                          if forbidden in flist:
-                              raise SystemExit(f"{path.name} ({src_label}): forbidden file {forbidden}")
+                  for forbidden in forbidden_files:
+                      if forbidden in flist:
+                          raise SystemExit(f"{path.name} ({src_label}): forbidden file {forbidden}")
 
-              depends = idx.get("depends", [])
+              depends = idx.get("depends")
+              if not isinstance(depends, list) or not all(isinstance(d, str) for d in depends):
+                  raise SystemExit(f"{path.name}: invalid depends field: {depends!r}")
               print(f"{path.name}: name={idx['name']} version={idx['version']} subdir={idx.get('subdir')} depends={depends}")
               print(f"  paths_count={len(paths_files)} payload_count={len(payload_files)}")
 
-              if not any(
-                  (d == "mojo-compiler ==1.3.0" or d.startswith("mojo-compiler ==1.3.0 "))
-                  and ".dev" not in d
-                  for d in depends
-              ):
-                  raise SystemExit(f"{path.name}: missing exact non-dev mojo-compiler ==1.3.0 in depends: {depends}")
-
-              libsqlite_deps = [d for d in depends if dep_name(d) == "libsqlite"]
-              if not libsqlite_deps:
-                  raise SystemExit(f"{path.name}: missing libsqlite dependency in {depends}")
-              for d in libsqlite_deps:
-                  if ">=3.40" not in d:
-                      raise SystemExit(f"{path.name}: libsqlite dep missing >=3.40: {d}")
-                  if ">=3.55" in d or "<4.0a0" in d:
-                      raise SystemExit(f"{path.name}: unexpected libsqlite run_exports constraint leaked: {d}")
-
               dev_forbidden = {"python", "hatchling", "pytest", "uv", "pip", "twine"}
               if is_core:
-                  forbidden_deps = dev_forbidden | {"perno", "moqlite-perno"}
+                  forbidden_deps = dev_forbidden | {"perno", "moqlite-perno", "moqlite"}
+                  expected_dep_names = {"mojo-compiler", "libsqlite"}
               else:
-                  forbidden_deps = dev_forbidden
-                  if not any(
-                      d == f"moqlite =={expected_ver}" or d.startswith(f"moqlite =={expected_ver} ")
-                      for d in depends
-                  ):
-                      raise SystemExit(f"{path.name}: missing moqlite =={expected_ver} in depends: {depends}")
-                  if not any(
-                      d == "perno >=1.3.0,<1.4" or d.startswith("perno >=1.3.0,<1.4 ")
-                      for d in depends
-                  ):
-                      raise SystemExit(f"{path.name}: missing perno >=1.3.0,<1.4 in depends: {depends}")
+                  forbidden_deps = dev_forbidden | {"moqlite-perno"}
+                  expected_dep_names = {"mojo-compiler", "libsqlite", "moqlite", "perno"}
 
               bad_deps = [d for d in depends if dep_name(d) in forbidden_deps]
               if bad_deps:
                   raise SystemExit(f"{path.name}: forbidden dependencies present: {bad_deps}")
+
+              actual_dep_names = {dep_name(d) for d in depends}
+              if actual_dep_names != expected_dep_names:
+                  raise SystemExit(
+                      f"{path.name}: expected exact dep set {sorted(expected_dep_names)}, got {sorted(actual_dep_names)} ({depends})"
+                  )
+
+              mc_deps = [d for d in depends if dep_name(d) == "mojo-compiler"]
+              if len(mc_deps) != 1 or not MOJO_COMPILER_RE.fullmatch(mc_deps[0]):
+                  raise SystemExit(f"{path.name}: expected exactly 1 exact release mojo-compiler ==1.3.0 dep, got {mc_deps}")
+
+              libsqlite_deps = [d for d in depends if dep_name(d) == "libsqlite"]
+              if len(libsqlite_deps) != 1 or not LIBSQLITE_RE.fullmatch(libsqlite_deps[0]):
+                  raise SystemExit(f"{path.name}: expected exactly 1 libsqlite >=3.40 dep, got {libsqlite_deps}")
+
+              if not is_core:
+                  moqlite_deps = [d for d in depends if dep_name(d) == "moqlite"]
+                  if len(moqlite_deps) != 1 or not MOQLITE_DEP_RE.fullmatch(moqlite_deps[0]):
+                      raise SystemExit(f"{path.name}: expected exactly 1 moqlite =={expected_ver} dep, got {moqlite_deps}")
+                  perno_deps = [d for d in depends if dep_name(d) == "perno"]
+                  if len(perno_deps) != 1 or not PERNO_DEP_RE.fullmatch(perno_deps[0]):
+                      raise SystemExit(f"{path.name}: expected exactly 1 perno >=1.3.0,<1.4 dep, got {perno_deps}")
 
           inspect_archive(core[0], "moqlite", is_core=True)
           inspect_archive(comp[0], "moqlite-perno", is_core=False)

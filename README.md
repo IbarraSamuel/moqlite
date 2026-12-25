@@ -674,8 +674,8 @@ All public symbols are re-exported from the top-level `moqlite` module:
   - `Synchronous`: `.off`, `.normal`, `.full`, `.extra`
   - `ColumnType`: `.integer`, `.float`, `.text`, `.blob`, `.null`
 - **Annotations (`sql_attr`)**:
-  - `@__annotation(sql_attr.column("sql_col_name"))` — map a struct field to a different SQL column name during by-name decoding
-  - `@__annotation(sql_attr.skip)` — exclude a `Defaultable` field from SQL decoding
+  - `@__annotation(sql_attr.column("sql_col_name"))` — map a struct field to a different SQL column name during by-name decoding and struct binding
+  - `@__annotation(sql_attr.skip)` — exclude a `Defaultable` field from SQL decoding and struct binding
 - **Null sentinel**: `Null()`
 - **Result code constants**: `SQLITE_OK`, `SQLITE_ERROR`, `SQLITE_PERM`, `SQLITE_ABORT`, `SQLITE_BUSY`, `SQLITE_LOCKED`, `SQLITE_NOMEM`, `SQLITE_READONLY`, `SQLITE_INTERRUPT`, `SQLITE_IOERR`, `SQLITE_CORRUPT`, `SQLITE_FULL`, `SQLITE_CANTOPEN`, `SQLITE_SCHEMA`, `SQLITE_TOOBIG`, `SQLITE_CONSTRAINT`, `SQLITE_MISMATCH`, `SQLITE_MISUSE`, `SQLITE_AUTH`, `SQLITE_FORMAT`, `SQLITE_RANGE`, `SQLITE_NOTADB`, `SQLITE_ROW`, `SQLITE_DONE`, plus extended codes (`SQLITE_CONSTRAINT_UNIQUE`, `SQLITE_CONSTRAINT_PRIMARYKEY`, `SQLITE_CONSTRAINT_FOREIGNKEY`, `SQLITE_CONSTRAINT_NOTNULL`, `SQLITE_CONSTRAINT_CHECK`, `SQLITE_CONSTRAINT_TRIGGER`, `SQLITE_CONSTRAINT_ROWID`, `SQLITE_BUSY_RECOVERY`, `SQLITE_BUSY_SNAPSHOT`, `SQLITE_READONLY_RECOVERY`, `SQLITE_READONLY_CANTLOCK`, `SQLITE_READONLY_DBMOVED`)
 
@@ -757,6 +757,7 @@ moqlite/
 │   ├── test_transactions_and_concurrency.mojo # Savepoints, auto-rollback, WAL concurrency & TSan tests
 │   └── test_types_and_codec.mojo            # Strict numeric/storage-class codec & UTF-8/BLOB tests
 ├── CHANGELOG.md
+├── LICENSE
 ├── pixi.toml
 └── pixi.lock
 ```
