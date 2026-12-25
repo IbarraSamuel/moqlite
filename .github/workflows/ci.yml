@@ -199,13 +199,18 @@ jobs:
               if idx.get("version") != expected_ver:
                   raise SystemExit(f"{path.name}: expected version {expected_ver!r}, got {idx.get('version')!r}")
 
+              allowed_test_mojo = (
+                  {"etc/conda/test-files/moqlite/0/tests/test_mojoc_consumer.mojo"}
+                  if is_core
+                  else {"etc/conda/test-files/moqlite-perno/0/tests/test_mojoc_perno_consumer.mojo"}
+              )
               all_files = [("paths.json", paths_files), ("payload", payload_files)]
               target_mojoc = "lib/mojo/moqlite.mojoc" if is_core else "lib/mojo/moqlite_perno.mojoc"
               for src_label, flist in all_files:
                   if target_mojoc not in flist:
                       raise SystemExit(f"{path.name} ({src_label}): missing {target_mojoc}")
                   for f in flist:
-                      if f.endswith(".mojo"):
+                      if f.endswith(".mojo") and f not in allowed_test_mojo:
                           raise SystemExit(f"{path.name} ({src_label}): unexpected .mojo source file: {f}")
                       if "crashdb" in f or f.endswith("settings.dat"):
                           raise SystemExit(f"{path.name} ({src_label}): unexpected crashdb artifact: {f}")
