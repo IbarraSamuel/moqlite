@@ -693,15 +693,17 @@ def test_any_io_and_sim_run_dst() raises:
                 pool.close(io)
                 return got
 
-            var res_pool = sim_run(
-                sim_pool_entry,
-                seed=seed,
-                faults=SimFaultConfig(sched_shuffle_pct=50),
-            )
-            _cleanup_db_files(db_path)
-            assert_true(res_pool.zero_leaks)
-            assert_equal(res_pool.open_fds, 0)
-            assert_equal(res_pool.value, Int64(50))
+            try:
+                var res_pool = sim_run(
+                    sim_pool_entry,
+                    seed=seed,
+                    faults=SimFaultConfig(sched_shuffle_pct=50),
+                )
+                assert_true(res_pool.zero_leaks)
+                assert_equal(res_pool.open_fds, 0)
+                assert_equal(res_pool.value, Int64(50))
+            finally:
+                _cleanup_db_files(db_path)
     finally:
         _cleanup_dir(dir_path)
 

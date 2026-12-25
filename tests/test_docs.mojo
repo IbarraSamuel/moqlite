@@ -73,6 +73,56 @@ def _compile_doc_block(
         _cleanup_file(out_bin)
 
 
+def _is_ident_byte(b: Byte) -> Bool:
+    return (
+        (b >= Byte(ord("a")) and b <= Byte(ord("z")))
+        or (b >= Byte(ord("A")) and b <= Byte(ord("Z")))
+        or (b >= Byte(ord("0")) and b <= Byte(ord("9")))
+        or b == Byte(ord("_"))
+    )
+
+
+def _leading_backticks(s: String) -> Int:
+    var bs = s.as_bytes()
+    var count = 0
+    while count < len(bs) and bs[count] == Byte(ord("`")):
+        count += 1
+    return count
+
+
+def _mojo_fence_len(trimmed: String) -> Int:
+    var bt_count = _leading_backticks(trimmed)
+    if bt_count < 3:
+        return 0
+    var bs = trimmed.as_bytes()
+    var n = len(bs)
+    var i = bt_count
+    while i < n and (bs[i] == Byte(ord(" ")) or bs[i] == Byte(ord("\t"))):
+        i += 1
+    var j = i
+    while j < n:
+        if bs[j] == Byte(ord("`")):
+            return 0
+        j += 1
+    if n - i < 4:
+        return 0
+    if (
+        bs[i] != Byte(ord("m"))
+        or bs[i + 1] != Byte(ord("o"))
+        or bs[i + 2] != Byte(ord("j"))
+        or bs[i + 3] != Byte(ord("o"))
+    ):
+        return 0
+    if n - i > 4 and _is_ident_byte(bs[i + 4]):
+        return 0
+    return bt_count
+
+
+def _is_closing_fence(trimmed: String, open_len: Int) -> Bool:
+    var bt_count = _leading_backticks(trimmed)
+    return bt_count >= open_len and bt_count == trimmed.byte_length()
+
+
 def _scan_markdown_files(
     md_files: List[String],
     include_flags: String,
@@ -88,6 +138,7 @@ def _scan_markdown_files(
 
         var lines = content.splitlines()
         var in_mojo = False
+        var open_fence_len = 0
         var is_fragment = False
         var is_compile_fail = False
         var pending_fragment = False
@@ -104,8 +155,10 @@ def _scan_markdown_files(
                 if trimmed == "<!-- doc-test: compile-fail -->":
                     pending_compile_fail = True
                     continue
-                if trimmed == "```mojo":
+                var fence_len = _mojo_fence_len(trimmed)
+                if fence_len > 0:
                     in_mojo = True
+                    open_fence_len = fence_len
                     is_fragment = pending_fragment
                     is_compile_fail = pending_compile_fail
                     pending_fragment = False
@@ -116,8 +169,9 @@ def _scan_markdown_files(
                         pending_fragment = False
                         pending_compile_fail = False
             else:
-                if trimmed == "```":
+                if _is_closing_fence(trimmed, open_fence_len):
                     in_mojo = False
+                    open_fence_len = 0
                     block_idx += 1
                     if is_fragment:
                         fragments += 1

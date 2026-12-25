@@ -43,7 +43,13 @@ default = { solve-group = "default" }
 perno = { features = ["perno"], solve-group = "perno" }
 
 [feature.perno.tasks]
-build-perno-package = { cmd = "sh -c 'mkdir -p package && mojo precompile --Werror -I package moqlite_perno/moqlite_perno -o package/moqlite_perno.mojoc'", depends-on = ["precompile"] }
+build-perno-package = { cmd = """sh -eu -c '
+mkdir -p package
+TMP_DIR="$(mktemp -d package/.moqlite_perno.tmp.XXXXXX)"
+trap "rm -rf \\"$TMP_DIR\\"" EXIT
+mojo precompile --Werror -I package moqlite_perno/moqlite_perno -o "$TMP_DIR/moqlite_perno.mojoc"
+mv -f "$TMP_DIR/moqlite_perno.mojoc" package/moqlite_perno.mojoc
+'""", depends-on = ["precompile"] }
 test-perno = { cmd = "mojo run --Werror -I package tests/test_perno_async.mojo", depends-on = ["build-perno-package"] }
 test-perno-docs = { cmd = "mojo run --Werror -I package tests/test_docs.mojo --perno", depends-on = ["build-perno-package"] }
 
@@ -83,8 +89,12 @@ EOF
 
 cp "$REPO_DIR/tests/test_mojoc_perno_consumer.mojo" "$TMP_DIR/main.mojo"
 
-PATH="${PATH#$REPO_DIR/.pixi/envs/perno/bin:}"
-PATH="${PATH#$REPO_DIR/.pixi/envs/default/bin:}"
+PATH="$(python3 - "$REPO_DIR/.pixi/envs/perno/bin" "$REPO_DIR/.pixi/envs/default/bin" << "PY"
+import os, sys
+rm = {os.path.normpath(p) for p in sys.argv[1:]}
+print(os.pathsep.join(e for e in os.environ.get("PATH", "").split(os.pathsep) if e and os.path.normpath(e) not in rm))
+PY
+)"
 export PATH
 unset PIXI_PROJECT_MANIFEST PIXI_PROJECT_NAME PIXI_PROJECT_ROOT PIXI_PROJECT_VERSION \
       PIXI_WORKSPACE_MANIFEST PIXI_WORKSPACE_NAME PIXI_WORKSPACE_ROOT PIXI_WORKSPACE_VERSION \
@@ -107,8 +117,11 @@ assert meta["name"] == "moqlite-perno"
 assert meta["version"] == "1.3.0"
 files = meta.get("files", [])
 assert "lib/mojo/moqlite_perno.mojoc" in files, f"Missing moqlite_perno.mojoc in files: {files}"
+mojo_files = [f for f in files if f.endswith(".mojo")]
+assert not mojo_files, f"Source .mojo file leaked into package files: {mojo_files}"
 depends = meta.get("depends", [])
 assert any(d == "mojo-compiler ==1.3.0" or (d.startswith("mojo-compiler ==1.3.0 ") and ".dev" not in d) for d in depends), f"Expected exact mojo-compiler ==1.3.0 pin in depends: {depends}"
+assert any(d.split()[0] == "libsqlite" and ">=3.40" in d for d in depends), f"Expected libsqlite >=3.40 in depends: {depends}"
 dep_names = {d.split()[0].lower() for d in depends}
 for req in ("moqlite", "perno", "libsqlite"):
     assert req in dep_names, f"Missing required dep {req!r} in depends: {depends}"
@@ -150,7 +163,7 @@ EOF
   ASAN_FLAGS="-Xlinker $TMP_DIR/kgen_shim.o"
   ASAN_RT="$(clang -print-file-name=libclang_rt.asan_osx_dynamic.dylib)"
   ASAN_SYM="$(nm -gU "$ASAN_RT" | awk "/___asan_version_mismatch_check/{print \\$3; exit}")"
-  if [ -n "$ASAN_SYM" ]; then
+  if [ -n "$ASAN_SYM" ] && [ "$ASAN_SYM" != "___asan_version_mismatch_check_v8" ]; then
     ASAN_FLAGS="$ASAN_FLAGS -Xlinker -alias -Xlinker $ASAN_SYM -Xlinker ___asan_version_mismatch_check_v8"
   fi
 fi
@@ -223,9 +236,29 @@ test-perno-all = { depends-on = [
 ] }
 
 [tasks]
-precompile = "mkdir -p package && mojo precompile --Werror src/ -o package/moqlite.mojoc"
+precompile = """sh -eu -c '
+mkdir -p package
+TMP_DIR="$(mktemp -d package/.moqlite.tmp.XXXXXX)"
+trap "rm -rf \\"$TMP_DIR\\"" EXIT
+mojo precompile --Werror src/ -o "$TMP_DIR/moqlite.mojoc"
+mv -f "$TMP_DIR/moqlite.mojoc" package/moqlite.mojoc
+'"""
 format = "mojo format src/ tests/ moqlite_perno/moqlite_perno/"
-build-alloc-spy = "sh -c 'set -e; if [ \"$(uname -s)\" = \"Darwin\" ]; then clang -O2 -Wall -Wextra -Werror -shared -undefined dynamic_lookup tests/support/alloc_spy.c -o /tmp/libmoqlite_alloc_spy.dylib; else clang -O2 -Wall -Wextra -Werror -shared -fPIC tests/support/alloc_spy.c -o /tmp/libmoqlite_alloc_spy.so -ldl; fi'"
+build-alloc-spy = """sh -eu -c '
+if [ "$(uname -s)" = "Darwin" ]; then
+  OUT="/tmp/libmoqlite_alloc_spy.dylib"
+  TMP_OUT="${OUT}.tmp.$$"
+  trap "rm -f \\"$TMP_OUT\\"" EXIT
+  clang -O2 -Wall -Wextra -Werror -shared -undefined dynamic_lookup tests/support/alloc_spy.c -o "$TMP_OUT"
+  mv -f "$TMP_OUT" "$OUT"
+else
+  OUT="/tmp/libmoqlite_alloc_spy.so"
+  TMP_OUT="${OUT}.tmp.$$"
+  trap "rm -f \\"$TMP_OUT\\"" EXIT
+  clang -O2 -Wall -Wextra -Werror -shared -fPIC tests/support/alloc_spy.c -o "$TMP_OUT" -ldl
+  mv -f "$TMP_OUT" "$OUT"
+fi
+'"""
 
 test-core = { cmd = "mojo run --Werror -I package tests/test_core.mojo", depends-on = ["precompile"] }
 test-types = { cmd = "mojo run --Werror -I package tests/test_types_and_codec.mojo", depends-on = ["precompile"] }
@@ -263,92 +296,174 @@ python3 - << "PY"
 import pathlib, re, sys
 
 private_pat = re.compile(
-    r"(\\bstd\\.builtin\\b|\\bstd\\.sys\\._|\\b_unsafe_get_enum_payload\\b|\\bpop\\.global_alloc\\b|\\b__mlir_op\\b|\\b_get_kgen_string\\b)"
+    r"(\\bstd\\s*\\.\\s*builtin\\b"
+    r"|\\bstd\\s*\\.\\s*sys\\s*\\.\\s*_"
+    r"|\\b_unsafe_get_enum_payload\\b"
+    r"|\\bpop\\s*\\.\\s*global_alloc\\b"
+    r"|\\b__mlir_op\\b"
+    r"|\\b_get_kgen_string\\b)"
+)
+sys_priv_import_pat = re.compile(
+    r"\\bfrom\\s+std\\s*\\.\\s*sys(?:\\s*\\.\\s*\\w+)*\\s+import\\s+(?:\\(([^)]*)\\)|([^;#\\n]*))"
 )
 perno_pat = re.compile(
-    r"(?:^|[;:])\\s*(?:from\\s+perno\\b|import\\s+(?:[\\w.]+(?:\\s+as\\s+\\w+)?\\s*,\\s*)*perno\\b)"
+    r"(?:^|[;:])\\s*(?:"
+    r"from\\s+(?:perno|moqlite_perno)\\b"
+    r"|import\\s+(?:\\(\\s*)?(?:\\w+(?:\\s*\\.\\s*\\w+)*(?:\\s+as\\s+\\w+)?\\s*,\\s*)*(?:perno|moqlite_perno)\\b"
+    r")"
 )
+TEMPLATE_PREFIXES = {"t", "T", "rt", "rT", "Rt", "RT", "tr", "tR", "Tr", "TR"}
+RAW_PREFIXES = {"r", "R", "rt", "rT", "Rt", "RT", "tr", "tR", "Tr", "TR"}
+
+def _string_prefix(text: str, quote_idx: int) -> str:
+    j = quote_idx
+    while j > 0 and (text[j - 1].isalnum() or text[j - 1] == "_"):
+        j -= 1
+    return text[j:quote_idx]
+
+def _is_line_continuation(text: str, i: int) -> int:
+    n = len(text)
+    if i + 1 < n and text[i + 1] == "\\n":
+        return 2
+    if i + 2 < n and text[i + 1] == "\\r" and text[i + 2] == "\\n":
+        return 3
+    return 0
 
 def code_segments(text: str):
-    i = 0
     n = len(text)
-    lineno = 1
-    in_triple = None
-    in_quote = None
-    seg_start = 0
-    seg_lineno = 1
     out = []
 
-    def flush(end_idx: int):
-        if end_idx > seg_start:
-            out.append((seg_lineno, text[seg_start:end_idx]))
-
-    while i < n:
-        ch = text[i]
-        if in_triple is not None:
-            if ch == "\\\\" and i + 1 < n:
-                if text[i + 1] == "\\n":
+    def scan_string(i: int, lineno: int, quote: str, is_template: bool, is_raw: bool):
+        qlen = len(quote)
+        while i < n:
+            ch = text[i]
+            if not is_raw and ch == "\\\\" and i + 1 < n:
+                if text[i + 1] == "\\r" and i + 2 < n and text[i + 2] == "\\n":
                     lineno += 1
-                i += 2
+                    i += 3
+                elif text[i + 1] == "\\n":
+                    lineno += 1
+                    i += 2
+                else:
+                    i += 2
                 continue
-            if text.startswith(in_triple, i):
-                i += 3
-                in_triple = None
-                seg_start = i
-                seg_lineno = lineno
-                continue
+            if is_template:
+                if text.startswith("{" * 2, i) or text.startswith("}" * 2, i):
+                    i += 2
+                    continue
+                if ch == "{":
+                    i, lineno = scan_code(i + 1, lineno, stop_on_rbrace=True)
+                    continue
+            if text.startswith(quote, i):
+                return i + qlen, lineno
+            if qlen == 1 and ch == "\\n":
+                return i + 1, lineno + 1
             if ch == "\\n":
                 lineno += 1
             i += 1
-            continue
-        if in_quote is not None:
-            if ch == "\\\\" and i + 1 < n:
-                if text[i + 1] == "\\n":
+        return i, lineno
+
+    def scan_code(i: int, lineno: int, stop_on_rbrace: bool = False):
+        buf = []
+        seg_lineno = lineno
+        paren_depth = 0
+        brace_depth = 0
+
+        def flush():
+            if buf:
+                seg = "".join(buf)
+                buf.clear()
+                if seg.strip():
+                    out.append((seg_lineno, seg))
+
+        while i < n:
+            ch = text[i]
+            if ch == "\\\\":
+                step = _is_line_continuation(text, i)
+                if step:
+                    i += step
                     lineno += 1
-                i += 2
-                continue
-            if ch == in_quote or ch == "\\n":
-                if ch == "\\n":
+                    continue
+            if ch == "#":
+                nl = text.find("\\n", i)
+                if paren_depth > 0 or stop_on_rbrace:
+                    if nl == -1:
+                        i = n
+                        break
+                    buf.append(" ")
+                    i = nl + 1
                     lineno += 1
-                in_quote = None
-                i += 1
-                seg_start = i
+                    continue
+                flush()
+                if nl == -1:
+                    i = n
+                    break
+                i = nl + 1
+                lineno += 1
                 seg_lineno = lineno
                 continue
+            if text.startswith("\\"\\"\\"", i) or text.startswith("\\x27\\x27\\x27", i):
+                prefix = _string_prefix(text, i)
+                is_tpl = prefix in TEMPLATE_PREFIXES
+                is_raw = prefix in RAW_PREFIXES
+                if not buf:
+                    seg_lineno = lineno
+                buf.append("\\"\\"")
+                quote = text[i : i + 3]
+                i, lineno = scan_string(i + 3, lineno, quote, is_tpl, is_raw)
+                continue
+            if ch == "\\"" or ch == "\\x27":
+                prefix = _string_prefix(text, i)
+                is_tpl = prefix in TEMPLATE_PREFIXES
+                is_raw = prefix in RAW_PREFIXES
+                if not buf:
+                    seg_lineno = lineno
+                buf.append("\\"\\"")
+                i, lineno = scan_string(i + 1, lineno, ch, is_tpl, is_raw)
+                continue
+            if ch == "(":
+                paren_depth += 1
+                if not buf:
+                    seg_lineno = lineno
+                buf.append(ch)
+                i += 1
+                continue
+            if ch == ")":
+                if paren_depth > 0:
+                    paren_depth -= 1
+                if not buf:
+                    seg_lineno = lineno
+                buf.append(ch)
+                i += 1
+                continue
+            if stop_on_rbrace:
+                if ch == "{":
+                    brace_depth += 1
+                elif ch == "}":
+                    if brace_depth == 0:
+                        flush()
+                        return i + 1, lineno
+                    brace_depth -= 1
+            if ch == "\\n":
+                if paren_depth > 0:
+                    buf.append(" ")
+                    i += 1
+                    lineno += 1
+                    continue
+                flush()
+                i += 1
+                lineno += 1
+                seg_lineno = lineno
+                continue
+            if not buf and ch not in (" ", "\\t", "\\r"):
+                seg_lineno = lineno
+            if ch != "\\r":
+                buf.append(ch)
             i += 1
-            continue
-        if ch == "#":
-            flush(i)
-            nl = text.find("\\n", i)
-            if nl == -1:
-                i = n
-                seg_start = n
-                break
-            i = nl + 1
-            lineno += 1
-            seg_start = i
-            seg_lineno = lineno
-            continue
-        if text.startswith("\\"\\"\\"", i) or text.startswith("\\x27\\x27\\x27", i):
-            flush(i)
-            in_triple = text[i : i + 3]
-            i += 3
-            continue
-        if ch == "\\"" or ch == "\\x27":
-            flush(i)
-            in_quote = ch
-            i += 1
-            continue
-        if ch == "\\n":
-            flush(i)
-            i += 1
-            lineno += 1
-            seg_start = i
-            seg_lineno = lineno
-            continue
-        i += 1
-    if in_triple is None and in_quote is None:
-        flush(n)
+        flush()
+        return i, lineno
+
+    scan_code(0, 1, stop_on_rbrace=False)
     return out
 
 hits = []
@@ -357,8 +472,16 @@ for p in sorted(pathlib.Path("src").rglob("*.mojo")):
     for lineno, seg in code_segments(p.read_text(encoding="utf-8")):
         if perno_pat.search(seg):
             hits.append(f"{p}:{lineno}: [perno-dep] {seg.strip()}")
-        if not in_compat and private_pat.search(seg):
-            hits.append(f"{p}:{lineno}: [private-hook] {seg.strip()}")
+        if not in_compat:
+            matched_private = bool(private_pat.search(seg))
+            if not matched_private:
+                for m in sys_priv_import_pat.finditer(seg):
+                    clause = m.group(1) if m.group(1) is not None else m.group(2)
+                    if re.search(r"(?:^|,)\\s*_\\w+", clause):
+                        matched_private = True
+                        break
+            if matched_private:
+                hits.append(f"{p}:{lineno}: [private-hook] {seg.strip()}")
 
 if hits:
     print("ERROR: Compat/isolation audit failed:", file=sys.stderr)
@@ -399,7 +522,7 @@ EOF
   ASAN_FLAGS="-Xlinker $TMP_DIR/kgen_shim.o"
   ASAN_RT="$(clang -print-file-name=libclang_rt.asan_osx_dynamic.dylib)"
   ASAN_SYM="$(nm -gU "$ASAN_RT" | awk "/___asan_version_mismatch_check/{print \\$3; exit}")"
-  if [ -n "$ASAN_SYM" ]; then
+  if [ -n "$ASAN_SYM" ] && [ "$ASAN_SYM" != "___asan_version_mismatch_check_v8" ]; then
     ASAN_FLAGS="$ASAN_FLAGS -Xlinker -alias -Xlinker $ASAN_SYM -Xlinker ___asan_version_mismatch_check_v8"
   fi
 fi
@@ -486,7 +609,12 @@ EOF
 
 cp "$REPO_DIR/tests/test_mojoc_consumer.mojo" "$TMP_DIR/main.mojo"
 
-PATH="${PATH#$REPO_DIR/.pixi/envs/default/bin:}"
+PATH="$(python3 - "$REPO_DIR/.pixi/envs/perno/bin" "$REPO_DIR/.pixi/envs/default/bin" << "PY"
+import os, sys
+rm = {os.path.normpath(p) for p in sys.argv[1:]}
+print(os.pathsep.join(e for e in os.environ.get("PATH", "").split(os.pathsep) if e and os.path.normpath(e) not in rm))
+PY
+)"
 export PATH
 unset PIXI_PROJECT_MANIFEST PIXI_PROJECT_NAME PIXI_PROJECT_ROOT PIXI_PROJECT_VERSION \
       PIXI_WORKSPACE_MANIFEST PIXI_WORKSPACE_NAME PIXI_WORKSPACE_ROOT PIXI_WORKSPACE_VERSION \
@@ -515,10 +643,12 @@ assert meta["name"] == "moqlite"
 assert meta["version"] == "1.3.0"
 files = meta.get("files", [])
 assert "lib/mojo/moqlite.mojoc" in files, f"Missing moqlite.mojoc in files: {files}"
+mojo_files = [f for f in files if f.endswith(".mojo")]
+assert not mojo_files, f"Source .mojo file leaked into package files: {mojo_files}"
 depends = meta.get("depends", [])
 assert any(d == "mojo-compiler ==1.3.0" or (d.startswith("mojo-compiler ==1.3.0 ") and ".dev" not in d) for d in depends), f"Expected exact mojo-compiler ==1.3.0 pin in depends: {depends}"
 assert any(d.split()[0] == "libsqlite" and ">=3.40" in d for d in depends), f"Expected libsqlite >=3.40 in depends: {depends}"
-forbidden = ("perno", "python", "hatchling", "pytest", "uv", "pip", "twine")
+forbidden = ("perno", "moqlite-perno", "python", "hatchling", "pytest", "uv", "pip", "twine")
 for dep in depends:
     assert dep.split()[0].lower() not in forbidden, f"Forbidden runtime dep: {dep!r}"
 print("OK: moqlite .conda metadata verified.")

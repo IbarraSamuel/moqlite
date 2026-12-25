@@ -1,5 +1,6 @@
 """Zero-allocation verification tests using `LD_PRELOAD` / `DYLD_INSERT_LIBRARIES` `alloc_spy`."""
 
+from std.benchmark import keep
 from std.testing import TestSuite, assert_equal, assert_true
 from support.alloc_spy_guard import AllocSpy
 
@@ -12,6 +13,7 @@ def test_alloc_spy_sanity_detects_real_alloc() raises:
     spy.reset()
     var probe = List[Byte](capacity=256)
     probe.append(Byte(1))
+    keep(probe)
     var count = spy.count()
     var thread_count = spy.thread_count()
     _ = probe^

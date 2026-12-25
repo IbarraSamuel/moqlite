@@ -443,9 +443,30 @@ def test_wal_checkpoint_and_online_backup() raises:
         _cleanup_db_files(db_path)
 
 
+def _parse_uint_part(part: String) raises -> Int:
+    assert_true(part.byte_length() > 0)
+    var val = 0
+    for b in part.as_bytes():
+        assert_true(b >= Byte(ord("0")) and b <= Byte(ord("9")))
+        assert_true(val < 1_000_000)
+        val = val * 10 + Int(b - Byte(ord("0")))
+    return val
+
+
 def test_database_new_apis() raises:
     var db = Database.open_in_memory()
-    assert_equal(db.sqlite_version(), "3.55.0")
+    var ver = db.sqlite_version()
+    var ver_parts = ver.split(".")
+    assert_true(
+        len(ver_parts) >= 2,
+        String(t"expected major.minor SQLite version, got '{ver}'"),
+    )
+    var major = _parse_uint_part(String(ver_parts[0]))
+    var minor = _parse_uint_part(String(ver_parts[1]))
+    assert_true(
+        (major > 3) or (major == 3 and minor >= 40),
+        String(t"expected SQLite >= 3.40, got '{ver}'"),
+    )
     assert_true(db.raw_handle() != 0)
     assert_true(db.interrupt_handle().is_valid())
 
