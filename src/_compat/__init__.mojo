@@ -94,3 +94,9 @@ def is_stdlib_string_literal[T: AnyType]() -> Bool:
         .name()
         .startswith("std.builtin.string_literal.StringLiteral[")
     )
+
+
+@inline(.always)
+def is_stdlib_optional[T: AnyType]() -> Bool:
+    """Return True if `T` is stdlib `Optional[...]`."""
+    return reflect[T].name().startswith("std.collections.optional.Optional[")

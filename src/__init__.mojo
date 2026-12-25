@@ -48,7 +48,7 @@ from .constants import (
     ThreadMode,
     TransactionMode,
 )
-from .database import Database, Savepoint, Transaction
+from .database import Database, InterruptHandle, Savepoint, Transaction
 from .error import SqliteError
 from .row import Row
 from .statement import MappedRowReader, RowIter, Statement

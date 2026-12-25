@@ -1,5 +1,6 @@
 """Structured `SqliteError` type capturing primary and extended SQLite result codes."""
 
+from std.collections import ImmSpan
 from std.ffi import c_int
 
 from .constants import (
@@ -58,8 +59,8 @@ struct SqliteError(Copyable, Equatable, Movable, Writable):
     ) -> SqliteError:
         """Create a library-level `SqliteError` (e.g., decode or lookup error).
         """
-        var c = Int32(code)
-        return SqliteError(c, c, operation, message^)
+        var primary = Int32(code & c_int(0xFF))
+        return SqliteError(primary, Int32(code), operation, message^)
 
     @staticmethod
     def from_raw(
@@ -139,3 +140,19 @@ struct SqliteError(Copyable, Equatable, Movable, Writable):
         writer.write(
             t"moqlite[{self.operation}] ({self.extended_code}): {self.message}"
         )
+
+
+@inline(.always)
+def _reject_interior_nul(
+    bytes: ImmSpan[Byte, _],
+    operation: StaticString,
+    label: StaticString,
+) raises SqliteError:
+    """Raise `SQLITE_MISUSE` if `bytes` contains any embedded NUL byte."""
+    for b in bytes:
+        if b == Byte(0):
+            raise SqliteError.library(
+                operation,
+                String(t"{label} must not contain NUL bytes."),
+                code=SQLITE_MISUSE,
+            )
