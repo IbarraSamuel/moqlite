@@ -11,7 +11,7 @@ Core `moqlite` (`src/`) has zero dependency on `perno`.
 - **UAF-free cooperative cancellation**: When a `StopToken` is passed, `moqlite_perno` registers a `StopCallbackNode` that sets an atomic stop flag before invoking `sqlite3_interrupt`. Even when stop fires mid-operation, the fiber waits unconditionally for `io.io_blocking` to finish and calls `unregister_callback` (spin-waiting for any concurrent foreign callback) before unwinding its stack frame or releasing its mutex/permit.
 - **Closure-scoped transactions off the reactor thread**: `transaction` / `write_transaction` run `BEGIN`, your closure, and `COMMIT` (or error `ROLLBACK`) inside a single `io.io_blocking` call so `Transaction.__deinit__` never blocks a P-core shard. Do not call `db.commit()` or `db.rollback()` manually inside the closure.
 - **WAL-optimized `AsyncPool`**: 1 serialized writer (`AsyncMutex`) + `N` read-only readers (`AsyncSemaphore`, `SQLITE_OPEN_READONLY`, `PRAGMA query_only = ON`). The writer opens first so file creation and WAL pragmas execute before readers connect.
-- **`:memory:` collapse**: For `:memory:`, `sqlite::memory:`, `file::memory:`, `file:///:memory:`, `file://localhost/:memory:`, and exact `mode=memory` URI queries, `AsyncPool` gracefully collapses to a single shared connection (`pool.is_memory() == True`, `pool.reader_count() == 0`) so readers and writers share the same schema.
+- **`:memory:` collapse**: For `:memory:`, `sqlite::memory:`, `file::memory:`, `file:<name>?mode=memory&cache=shared`, percent-encoded equivalents (e.g. `file:%3Amemory%3A`, `file:<name>?mode=memor%79`, `?%6dode=memory`), and empty-path private temporary databases (`""`, `"   "`, `file:`, `file:?cache=shared`), `AsyncPool` gracefully collapses to a single shared connection (`pool.is_memory() == True`, `pool.reader_count() == 0`) so readers and writers share the same schema. (Note: SQLite rejects `file:///:memory:` and `file://localhost/:memory:` with `SQLITE_CANTOPEN (14)` because it treats `/:memory:` as a literal root path, so those are not collapsed.)
 - **Always call `close(io)`**: Dropping the last handle falls back to `Database.__deinit__` (`sqlite3_close_v2`), whereas `close(io)` explicitly drains active operations and closes all handles off the reactor thread (idempotent and never cancelled).
 
 ## Caveats
@@ -20,8 +20,11 @@ Core `moqlite` (`src/`) has zero dependency on `perno`.
 - **`EagerIo` limitation**: `EagerIo.async_op` rejects `StopAwareSender` (`AsyncMutex.lock` / `AsyncSemaphore.acquire_permit`) with `IoError.CONCURRENCY_UNAVAILABLE` when contended. `moqlite_perno` uses lock-free `try_lock_guard()` / `try_acquire_permit()` fast paths for uncontended ops, but full async contention requires a concurrent `Io` (`FiberIo[DefaultProactor]`, `FiberIo[SimProactor]`, or `AnyIo` wrapping one).
 - **`SimProactor` vs `DefaultProactor`**: Under `perno.sim_run`, `SimProactor.submit_blocking` executes `work_fn` synchronously on the simulation fiber's thread (default 64 KiB stack; use `CoreShard[SimProactor]` + `FiberExecutor.run_fiber(..., usable_stack_bytes=FIBER_STACK_MEDIUM_BYTES)` for deeper SQLite CTE stacks). DST exercises async scheduling, virtual delays, contention, pre-cancelled `StopToken`s, and `AnyIo`; live mid-query preemption via `sqlite3_interrupt` requires `DefaultProactor`.
 - **CRITICAL — Mojo `1.3.0` ASAP `StopSource` lifetime**: `StopToken` holds a non-owning pointer to `StopSource`'s internal state. Under Mojo `1.3.0`'s ASAP destroyer, a `StopSource` can be destroyed right after `var tok = src.token()`, causing a use-after-free segfault! Always anchor `_ = stop_source` *after* all calls using `tok` (and after `TimeoutStopGuard.disarm(io.worker())`) have completed.
+- **CRITICAL — Mojo `1.3.0` + `perno.IoGroup.spawn` ASAP `db` / `pool` lifetime**: If a spawned closure captures `{imm db}` or `{imm pool}` and the parent does not touch `db`/`pool` *after* `grp.join_all_raising(io)`, Mojo `1.3.0`'s ASAP destroyer can drop the handle right after `grp.spawn(...)`, freeing `_AsyncDbState` / `_AsyncPoolState` and closing `sqlite3*` before child fibers execute (causing use-after-free / `SQLITE_MISUSE (21)`). Prefer passing `db.copy()` / `pool.copy()` as the `IoGroup.spawn` move argument (keeps refcount `>= 1` until the child finishes), or anchor `_ = db` / `_ = pool` after `grp.join_all_raising(io)`.
 
 ## Installation (Pixi)
+
+The `path = ".."` / `path = "."` entries below apply when configuring inside `moqlite_perno/`; external consumers should adjust those paths (or point to the published packages).
 
 ```toml
 [dependencies]
@@ -49,7 +52,7 @@ def entry(mut io: FiberIo[DefaultProactor]) raises -> Int:
 
     var bonus: Int64 = 10
 
-    def tx_body(mut conn: Database) raises {imm bonus} -> Int64:
+    def tx_body(conn: Database) raises {imm bonus} -> Int64:
         _ = conn.execute("INSERT INTO items (name) VALUES (?);", "beta")
         return conn.query_scalar[Int64]("SELECT COUNT(*) FROM items;") + bonus
 
@@ -84,15 +87,17 @@ def main() raises:
 
         var grp = IoGroup.for_io(io)
 
-        def reader(mut cio: FiberIo[DefaultProactor]) raises {imm pool} -> None:
-            var v = pool.query_scalar[Int64](
+        def reader(
+            mut cio: FiberIo[DefaultProactor], var p: AsyncPool
+        ) raises -> None:
+            var v = p.query_scalar[Int64](
                 cio, "SELECT v FROM kv WHERE k = ?;", 1
             )
             if v != 42:
                 raise Error("unexpected value")
 
-        grp.spawn(io, reader)
-        grp.spawn(io, reader)
+        grp.spawn(io, pool.copy(), reader)
+        grp.spawn(io, pool.copy(), reader)
         grp.join_all_raising(io)
 
         var count = pool.query_scalar[Int64](io, "SELECT COUNT(*) FROM kv;")

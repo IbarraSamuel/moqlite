@@ -100,7 +100,7 @@ def _close_work(raw: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> Int32:
 
 struct _SqliteClosureReq[
     R: Movable & Deinitable,
-    F: def(mut Database) raises SqliteError -> R,
+    F: def(Database) raises SqliteError -> R,
 ](Movable):
     var db_ptr: MutPointer[Database, MutUnsafeUntrackedOrigin]
     var fn_ptr: MutPointer[Self.F, MutUnsafeUntrackedOrigin]
@@ -125,7 +125,7 @@ struct _SqliteClosureReq[
 
 def _sqlite_closure_work[
     R: Movable & Deinitable,
-    F: def(mut Database) raises SqliteError -> R,
+    F: def(Database) raises SqliteError -> R,
 ](raw: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> Int32:
     var r = raw.unsafe_bitcast[_SqliteClosureReq[R, F]]()
     if _is_stop_flagged(r[].stop_flag):
@@ -140,7 +140,7 @@ def _sqlite_closure_work[
 
 struct _ClosureReq[
     R: Movable & Deinitable,
-    F: def(mut Database) raises -> R,
+    F: def(Database) raises -> R,
 ](Movable):
     var db_ptr: MutPointer[Database, MutUnsafeUntrackedOrigin]
     var fn_ptr: MutPointer[Self.F, MutUnsafeUntrackedOrigin]
@@ -165,7 +165,7 @@ struct _ClosureReq[
 
 def _closure_work[
     R: Movable & Deinitable,
-    F: def(mut Database) raises -> R,
+    F: def(Database) raises -> R,
 ](raw: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> Int32:
     var r = raw.unsafe_bitcast[_ClosureReq[R, F]]()
     if _is_stop_flagged(r[].stop_flag):
@@ -180,7 +180,7 @@ def _closure_work[
 
 struct _TxReq[
     R: Movable & Deinitable,
-    F: def(mut Database) raises -> R,
+    F: def(Database) raises -> R,
 ](Movable):
     var db_ptr: MutPointer[Database, MutUnsafeUntrackedOrigin]
     var mode: TransactionMode
@@ -208,7 +208,7 @@ struct _TxReq[
 
 def _tx_work[
     R: Movable & Deinitable,
-    F: def(mut Database) raises -> R,
+    F: def(Database) raises -> R,
 ](raw: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> Int32:
     var r = raw.unsafe_bitcast[_TxReq[R, F]]()
     if _is_stop_flagged(r[].stop_flag):
@@ -218,6 +218,9 @@ def _tx_work[
         var db_ptr = r[].db_ptr
         var tx = db_ptr[].transaction(r[].mode)
         var res = r[].fn_ptr[](db_ptr[])
+        if _is_stop_flagged(r[].stop_flag):
+            r[].stopped = True
+            return Int32(0)
         tx^.commit()
         r[].result = Optional(res^)
     except e:
@@ -246,7 +249,7 @@ def _borrow_slot(
 def _slot_run_sqlite[
     I: Io,
     R: Movable & Deinitable,
-    F: def(mut Database) raises SqliteError -> R,
+    F: def(Database) raises SqliteError -> R,
 ](
     mut io: I,
     db_slot_ptr: MutPointer[Optional[Database], MutUnsafeUntrackedOrigin],
@@ -300,7 +303,7 @@ def _slot_exec[
     stop_token: StopToken,
     closed_op: StaticString,
 ) raises AsyncSqliteError:
-    def _run(mut db: Database) raises SqliteError {imm sql} -> NoneType:
+    def _run(db: Database) raises SqliteError {imm sql} -> NoneType:
         db.exec(sql)
         return None
 
@@ -319,7 +322,7 @@ def _slot_execute[
     stop_token: StopToken,
     closed_op: StaticString,
 ) raises AsyncSqliteError -> Int64:
-    def _run(mut db: Database) raises SqliteError {imm sql, imm args} -> Int64:
+    def _run(db: Database) raises SqliteError {imm sql, imm args} -> Int64:
         return db.execute(sql, *args)
 
     return _slot_run_sqlite[I, Int64, type_of(_run)](
@@ -339,7 +342,7 @@ def _slot_execute_struct[
     closed_op: StaticString,
 ) raises AsyncSqliteError -> Int64:
     def _run(
-        mut db: Database,
+        db: Database,
     ) raises SqliteError {imm sql, imm val, imm strict} -> Int64:
         return db.execute_struct(sql, val, strict=strict)
 
@@ -360,7 +363,7 @@ def _slot_execute_many_structs[
     closed_op: StaticString,
 ) raises AsyncSqliteError -> Int64:
     def _run(
-        mut db: Database,
+        db: Database,
     ) raises SqliteError {imm sql, imm items, imm strict} -> Int64:
         return db.execute_many_structs(sql, items, strict=strict)
 
@@ -380,7 +383,7 @@ def _slot_query_all[
     closed_op: StaticString,
 ) raises AsyncSqliteError -> List[T]:
     def _run(
-        mut db: Database,
+        db: Database,
     ) raises SqliteError {imm sql, imm args} -> List[T]:
         comptime if BY_NAME:
             return db.query_all_by_name[T](sql, *args)
@@ -403,7 +406,7 @@ def _slot_query_one[
     closed_op: StaticString,
 ) raises AsyncSqliteError -> T:
     # MODE: 0 = query_one, 1 = query_one_by_name, 2 = query_scalar
-    def _run(mut db: Database) raises SqliteError {imm sql, imm args} -> T:
+    def _run(db: Database) raises SqliteError {imm sql, imm args} -> T:
         comptime if MODE == 1:
             return db.query_one_by_name[T](sql, *args)
         elif MODE == 2:
@@ -427,7 +430,7 @@ def _slot_query_opt[
     closed_op: StaticString,
 ) raises AsyncSqliteError -> Optional[T]:
     def _run(
-        mut db: Database,
+        db: Database,
     ) raises SqliteError {imm sql, imm args} -> Optional[T]:
         comptime if BY_NAME:
             return db.query_opt_by_name[T](sql, *args)
@@ -450,7 +453,7 @@ def _slot_wal_checkpoint[
     closed_op: StaticString,
 ) raises AsyncSqliteError -> CheckpointResult:
     def _run(
-        mut db: Database,
+        db: Database,
     ) raises SqliteError {imm mode, imm db_name} -> CheckpointResult:
         return db.wal_checkpoint(mode, db_name)
 
@@ -462,7 +465,7 @@ def _slot_wal_checkpoint[
 def _slot_with_connection[
     R: Movable & Deinitable,
     I: Io,
-    F: def(mut Database) raises -> R,
+    F: def(Database) raises -> R,
 ](
     mut io: I,
     db_slot_ptr: MutPointer[Optional[Database], MutUnsafeUntrackedOrigin],
@@ -505,7 +508,7 @@ def _slot_with_connection[
 def _slot_transaction[
     R: Movable & Deinitable,
     I: Io,
-    F: def(mut Database) raises -> R,
+    F: def(Database) raises -> R,
 ](
     mut io: I,
     db_slot_ptr: MutPointer[Optional[Database], MutUnsafeUntrackedOrigin],
@@ -581,8 +584,7 @@ def _retain_db_state(ptr: MutPointer[_AsyncDbState, MutUnsafeUntrackedOrigin]):
 
 
 def _release_db_state(ptr: MutPointer[_AsyncDbState, MutUnsafeUntrackedOrigin]):
-    if ptr[].refcount.fetch_sub[ordering=Ordering.release](1) == 1:
-        _ = ptr[].refcount.load[ordering=Ordering.acquire]()
+    if ptr[].refcount.fetch_sub[ordering=Ordering.acquire_release](1) == 1:
         var mp = ptr.unsafe_origin_cast[MutUntrackedOrigin]()
         mp.unsafe_deinit_pointee()
         dealloc(
@@ -928,7 +930,7 @@ struct AsyncDatabase(Copyable, Deinitable, Send, Sync):
     def with_connection[
         R: Movable & Deinitable,
         I: Io,
-        F: def(mut Database) raises -> R,
+        F: def(Database) raises -> R,
     ](
         self,
         mut io: I,
@@ -952,7 +954,7 @@ struct AsyncDatabase(Copyable, Deinitable, Send, Sync):
     def transaction[
         R: Movable & Deinitable,
         I: Io,
-        F: def(mut Database) raises -> R,
+        F: def(Database) raises -> R,
     ](
         self,
         mut io: I,
@@ -980,7 +982,7 @@ struct AsyncDatabase(Copyable, Deinitable, Send, Sync):
     def transaction[
         R: Movable & Deinitable,
         I: Io,
-        F: def(mut Database) raises -> R,
+        F: def(Database) raises -> R,
     ](
         self,
         mut io: I,

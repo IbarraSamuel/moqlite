@@ -66,18 +66,6 @@ def _make_untracked_str(s: StringSpan) -> StringSpan[ImmUnsafeUntrackedOrigin]:
     )
 
 
-@inline(.always)
-def _make_untracked_span[
-    T: AnyType
-](s: ImmSpan[T, _]) -> ImmSpan[T, ImmUnsafeUntrackedOrigin]:
-    return ImmSpan[T, ImmUnsafeUntrackedOrigin](
-        unsafe_ptr=s.unsafe_ptr().unsafe_origin_cast[
-            ImmUnsafeUntrackedOrigin
-        ](),
-        length=len(s),
-    )
-
-
 @fieldwise_init
 struct _StopInterruptCtx(TrivialRegisterPassable):
     var handle: SendInterruptHandle
@@ -205,11 +193,11 @@ def _run_blocking_cancellable[
     except e:
         io_err = Optional(e)
     _memory_pin(ctx_ptr)
-    _memory_pin(stop_ctx_ptr)
     if stop_armed:
         stop_token.unregister_callback(
             Pointer(to=stop_node).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
+    _memory_pin(stop_ctx_ptr)
     _ = stop_node
     _ = stop_ctx
     if io_err:

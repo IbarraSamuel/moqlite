@@ -53,7 +53,7 @@ from .database import (
 from .error import AsyncSqliteError
 
 
-# --- URL normalization mirroring moqlite/src/database.mojo (public-only copy) ---
+# --- URL normalization & SQLite URI percent-decoding (public-only copy) ---
 
 
 def _normalize_pool_url(database_url: StringSpan) -> Tuple[String, Bool]:
@@ -75,27 +75,53 @@ def _normalize_pool_url(database_url: StringSpan) -> Tuple[String, Bool]:
     return (String(s), False)
 
 
-def _bytes_eq(
+def _hex_digit(b: Byte) -> Int:
+    if b >= Byte(0x30) and b <= Byte(0x39):  # '0'..'9'
+        return Int(b - Byte(0x30))
+    if b >= Byte(0x41) and b <= Byte(0x46):  # 'A'..'F'
+        return Int(b - Byte(0x41)) + 10
+    if b >= Byte(0x61) and b <= Byte(0x66):  # 'a'..'f'
+        return Int(b - Byte(0x61)) + 10
+    return -1
+
+
+def _decoded_bytes_eq(
     bytes: ImmSpan[Byte, _], start: Int, length: Int, target: StaticString
 ) -> Bool:
+    """Compare a single-pass SQLite `%XX`-decoded byte slice against `target`.
+    """
     var tb = target.as_bytes()
-    if length != len(tb):
-        return False
-    for i in range(length):
-        if bytes[start + i] != tb[i]:
+    var tlen = len(tb)
+    var i = start
+    var stop = start + length
+    var j = 0
+    while i < stop:
+        var out_b = bytes[i]
+        if out_b == Byte(0x25) and i + 2 < stop:  # '%'
+            var hi = _hex_digit(bytes[i + 1])
+            var lo = _hex_digit(bytes[i + 2])
+            if hi >= 0 and lo >= 0:
+                out_b = Byte((hi << 4) | lo)
+                i += 3
+            else:
+                i += 1
+        else:
+            i += 1
+        if j >= tlen or out_b != tb[j]:
             return False
-    return True
+        j += 1
+    return j == tlen
 
 
 def _is_memory_url(database_url: StringSpan, uri_opt: Bool) -> Bool:
     var norm = _normalize_pool_url(database_url)
     var path = StringSpan(norm[0])
     var is_uri = uri_opt or norm[1]
-    if path == ":memory:":
+    if path == "" or path == ":memory:":
         return True
     if not is_uri:
         return False
-    # SQLite URI grammar: file:<path>?<query>#<fragment>
+    # SQLite URI grammar: file:[//authority]<path>?<query>#<fragment>
     var body = path.removeprefix("file:")
     var bytes = body.as_bytes()
     var end = len(bytes)
@@ -109,10 +135,26 @@ def _is_memory_url(database_url: StringSpan, uri_opt: Bool) -> Bool:
             q_idx = i
             break
     var path_end = end if q_idx < 0 else q_idx
+    var path_start = 0
+    var path_len = path_end
     if (
-        _bytes_eq(bytes, 0, path_end, ":memory:")
-        or _bytes_eq(bytes, 0, path_end, "///:memory:")
-        or _bytes_eq(bytes, 0, path_end, "//localhost/:memory:")
+        path_end >= 2
+        and bytes[0] == Byte(0x2F)  # '/'
+        and bytes[1] == Byte(0x2F)  # '/'
+    ):
+        var slash_idx = -1
+        for i in range(2, path_end):
+            if bytes[i] == Byte(0x2F):  # '/'
+                slash_idx = i
+                break
+        if slash_idx >= 0:
+            path_start = slash_idx
+            path_len = path_end - slash_idx
+        else:
+            path_start = path_end
+            path_len = 0
+    if _decoded_bytes_eq(bytes, path_start, path_len, "") or _decoded_bytes_eq(
+        bytes, path_start, path_len, ":memory:"
     ):
         return True
     if q_idx >= 0:
@@ -120,7 +162,20 @@ def _is_memory_url(database_url: StringSpan, uri_opt: Bool) -> Bool:
         var i = seg_start
         while i <= end:
             if i == end or bytes[i] == Byte(0x26):  # '&'
-                if _bytes_eq(bytes, seg_start, i - seg_start, "mode=memory"):
+                var eq_idx = -1
+                for k in range(seg_start, i):
+                    if bytes[k] == Byte(0x3D):  # '='
+                        eq_idx = k
+                        break
+                if (
+                    eq_idx >= 0
+                    and _decoded_bytes_eq(
+                        bytes, seg_start, eq_idx - seg_start, "mode"
+                    )
+                    and _decoded_bytes_eq(
+                        bytes, eq_idx + 1, i - eq_idx - 1, "memory"
+                    )
+                ):
                     return True
                 seg_start = i + 1
             i += 1
@@ -374,8 +429,7 @@ def _retain_pool_state(
 def _release_pool_state(
     ptr: MutPointer[_AsyncPoolState, MutUnsafeUntrackedOrigin]
 ):
-    if ptr[].refcount.fetch_sub[ordering=Ordering.release](1) == 1:
-        _ = ptr[].refcount.load[ordering=Ordering.acquire]()
+    if ptr[].refcount.fetch_sub[ordering=Ordering.acquire_release](1) == 1:
         var mp = ptr.unsafe_origin_cast[MutUntrackedOrigin]()
         mp.unsafe_deinit_pointee()
         dealloc(
@@ -413,9 +467,11 @@ struct _ReaderLease(Deinitable, Movable):
 struct AsyncPool(Copyable, Deinitable, Send, Sync):
     """WAL-optimized async SQLite3 pool (1 writer + N read-only readers).
 
-    For `:memory:` databases (including `sqlite::memory:` and `mode=memory` URIs),
-    the pool gracefully collapses to a single shared connection (`is_memory() == True`,
-    `reader_count() == 0`) so readers and writers share the same in-memory schema.
+    For `:memory:` databases (including `sqlite::memory:`, `file::memory:`,
+    `mode=memory` URIs, percent-encoded equivalents, and empty-path private
+    temporary databases like `""` or `file:`), the pool gracefully collapses to
+    a single shared connection (`is_memory() == True`, `reader_count() == 0`)
+    so readers and writers share the same schema.
 
     Note: on file databases each reader is opened with `SQLITE_OPEN_READONLY` and
     `PRAGMA query_only = ON;`. `PRAGMA query_only = ON` rejects SQL writes, though
@@ -570,13 +626,13 @@ struct AsyncPool(Copyable, Deinitable, Send, Sync):
 
     @inline(.always)
     def is_memory(self) -> Bool:
-        """Return `True` if this pool collapsed to a single `:memory:` connection.
+        """Return `True` when collapsed to 1 shared connection (`:memory:`, `mode=memory`, or empty-path private temp DB).
         """
         return self._state[].is_memory
 
     @inline(.always)
     def reader_count(self) -> Int:
-        """Number of dedicated read-only connections (`0` when collapsed for `:memory:`).
+        """Number of dedicated read-only connections (`0` when collapsed to 1 shared connection).
         """
         return self._state[].reader_count
 
@@ -843,7 +899,7 @@ struct AsyncPool(Copyable, Deinitable, Send, Sync):
     def with_reader[
         R: Movable & Deinitable,
         I: Io,
-        F: def(mut Database) raises -> R,
+        F: def(Database) raises -> R,
     ](
         self,
         mut io: I,
@@ -988,7 +1044,7 @@ struct AsyncPool(Copyable, Deinitable, Send, Sync):
     def with_writer[
         R: Movable & Deinitable,
         I: Io,
-        F: def(mut Database) raises -> R,
+        F: def(Database) raises -> R,
     ](
         self,
         mut io: I,
@@ -1012,7 +1068,7 @@ struct AsyncPool(Copyable, Deinitable, Send, Sync):
     def write_transaction[
         R: Movable & Deinitable,
         I: Io,
-        F: def(mut Database) raises -> R,
+        F: def(Database) raises -> R,
     ](
         self,
         mut io: I,
@@ -1040,7 +1096,7 @@ struct AsyncPool(Copyable, Deinitable, Send, Sync):
     def write_transaction[
         R: Movable & Deinitable,
         I: Io,
-        F: def(mut Database) raises -> R,
+        F: def(Database) raises -> R,
     ](
         self,
         mut io: I,
@@ -1082,8 +1138,11 @@ struct AsyncPool(Copyable, Deinitable, Send, Sync):
                     StopToken(),
                 )
             )
-            self._state[].reader_sem.close()
+        # Publish closed = 1 strictly before closing reader_sem so waiters woken
+        # with IoError.CANCELED always observe closed == 1 and report SQLITE_MISUSE.
         self._state[].closed.store[ordering=Ordering.release](1)
+        if held_permits:
+            self._state[].reader_sem.close()
         var dbs = List[Database]()
         if self._state[].writer:
             dbs.append(self._state[].writer.take())
