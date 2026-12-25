@@ -304,7 +304,7 @@ private_pat = re.compile(
     r"|\\b_get_kgen_string\\b)"
 )
 sys_priv_import_pat = re.compile(
-    r"\\bfrom\\s+std\\s*\\.\\s*sys(?:\\s*\\.\\s*\\w+)*\\s+import\\s+(?:\\(([^)]*)\\)|([^;#\\n]*))"
+    r"\\bfrom\\s+std\\s*\\.\\s*sys(?:\\s*\\.\\s*\\w+)*\\s+import(?:\\s*\\(([^)]*)\\)|\\s+([^;#\\n]*))"
 )
 perno_pat = re.compile(
     r"(?:^|[;:])\\s*(?:"
