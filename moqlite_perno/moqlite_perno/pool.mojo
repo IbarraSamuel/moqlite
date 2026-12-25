@@ -161,8 +161,8 @@ def _pool_open_work(raw: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> Int32:
             return Int32(0)
         # Ask SQLite directly whether `main` resolved to an empty/NULL filename
         # so `:memory:`, `mode=memory`, empty-path temp DBs, percent-encoded /
-        # `%00` URIs, duplicate `mode=`, and `sqlite:file:...` on `USE_URI=1`
-        # builds are all classified authoritatively without URI-parsing drift.
+        # `%00` URIs, duplicate `mode=`, and `sqlite:file:...` URIs are all
+        # classified authoritatively without URI-parsing drift.
         var db_list = (
             r[]
             .writer.value()
@@ -366,7 +366,7 @@ struct AsyncPool(Copyable, Deinitable, Send, Sync):
     shared connection with `is_memory() == True` and `reader_count() == 0`).
     This handles `:memory:`, `sqlite::memory:`, `file::memory:`, `mode=memory`
     URIs, percent-encoded/`%00` URIs, duplicate `mode=` parameters,
-    `sqlite:file:...` on `USE_URI=1` builds, and empty-path private temporary
+    `sqlite:file:...` URIs, and empty-path private temporary
     databases (e.g. `""` or `file:`) without URI-parsing drift, so readers and
     writers always share the same schema.
 

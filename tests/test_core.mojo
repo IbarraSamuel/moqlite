@@ -2,6 +2,7 @@
 
 from std.ffi import c_int, external_call
 from std.os import getenv, remove
+from std.os.path import exists
 from std.testing import (
     TestSuite,
     assert_equal,
@@ -26,6 +27,7 @@ from moqlite import (
     SQLITE_INTERRUPT,
     SQLITE_IOERR,
     SQLITE_MISMATCH,
+    SQLITE_MISUSE,
     SQLITE_NOTADB,
     SQLITE_RANGE,
     SQLITE_READONLY,
@@ -660,6 +662,87 @@ def test_sqlite_error_new_constants_and_predicates() raises:
     db_close^.close()
     var db_drop = Database.open_in_memory()
     assert_equal(db_drop.query_scalar[Int64]("SELECT 1"), Int64(1))
+
+
+def _main_db_file(db: Database) raises -> String:
+    var rows = db.query_all[Tuple[Int64, String, Optional[String]]](
+        "PRAGMA database_list;"
+    )
+    for i in range(len(rows)):
+        if rows[i][1] == "main":
+            if case .some(ref file_path) = rows[i][2]:
+                return String(file_path)
+            return String("")
+    raise Error("PRAGMA database_list missing 'main' entry")
+
+
+def test_sqlite_file_uri_normalization() raises:
+    var y1 = _temp_db_path("uri_y1")
+    var y2 = _temp_db_path("uri_y2")
+    var y3 = _temp_db_path("uri_y3")
+    var y4 = _temp_db_path("uri_y4")
+    _cleanup_db_files(y1)
+    _cleanup_db_files(y2)
+    _cleanup_db_files(y3)
+    _cleanup_db_files(y4)
+    try:
+        var mem_urls = List[String]()
+        mem_urls.append(String("sqlite:file::memory:"))
+        mem_urls.append(String("sqlite://file::memory:"))
+        mem_urls.append(String("sqlite:file:x.db?mode=memory"))
+        mem_urls.append(String("sqlite::memory:?cache=shared"))
+        mem_urls.append(String("sqlite://:memory:?cache=shared"))
+        for url in mem_urls:
+            var mdb = Database.open(url)
+            assert_equal(_main_db_file(mdb), "")
+            assert_equal(
+                mdb.query_scalar[String]("PRAGMA journal_mode;"), "memory"
+            )
+            mdb^.close()
+        assert_false(exists("file::memory:"))
+        assert_false(exists("file:x.db"))
+
+        var db1 = Database.open(String(t"sqlite:file:{y1}?mode=rwc"))
+        assert_equal(_main_db_file(db1), y1)
+        db1^.close()
+
+        var db1_plain = Database.open(String(t"sqlite:file:{y1}"))
+        assert_equal(_main_db_file(db1_plain), y1)
+        db1_plain^.close()
+
+        var db2 = Database.open(String(t"sqlite://file:{y2}?mode=rwc"))
+        assert_equal(_main_db_file(db2), y2)
+        db2^.close()
+
+        var db3 = Database.open(String(t"sqlite:file://{y3}?mode=rwc"))
+        assert_equal(_main_db_file(db3), y3)
+        db3^.close()
+
+        var db4_q = Database.open(String(t"sqlite://{y4}?mode=rwc"))
+        assert_equal(_main_db_file(db4_q), y4)
+        db4_q^.close()
+
+        var db4 = Database.open(String(t"sqlite://{y4}"))
+        assert_equal(_main_db_file(db4), y4)
+        db4^.close()
+
+        assert_false(exists(String(t"file:{y1}")))
+        assert_false(exists(String(t"file:{y2}")))
+        assert_false(exists(String(t"file:{y3}")))
+
+        var rejected_nul = False
+        try:
+            var _bad = Database.open(String("sqlite:file:with_nul\0.db"))
+            _bad^.close()
+        except err:
+            assert_equal(err.code, Int32(SQLITE_MISUSE))
+            rejected_nul = True
+        assert_true(rejected_nul)
+    finally:
+        _cleanup_db_files(y1)
+        _cleanup_db_files(y2)
+        _cleanup_db_files(y3)
+        _cleanup_db_files(y4)
 
 
 def main() raises:

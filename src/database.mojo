@@ -345,6 +345,7 @@ def _normalize_sqlite_path(database_url: StringSpan) -> Tuple[String, Bool]:
 
     - `:memory:` / `sqlite::memory:` -> (`":memory:"`, `False`)
     - `file:...` -> preserved as a native SQLite URI (`True`)
+    - `sqlite://file:...` / `sqlite:file:...` -> `file:...` (`True`, lowercase `file:` per SQLite spec)
     - `sqlite://path?query` / `sqlite:path?query` -> `file:path?query` (`True`)
     - `sqlite://path` / `sqlite:path` -> `path` (`False`)
     """
@@ -353,13 +354,12 @@ def _normalize_sqlite_path(database_url: StringSpan) -> Tuple[String, Bool]:
         return (String(":memory:"), False)
     if s.startswith("file:"):
         return (String(s), True)
-    if s.startswith("sqlite://"):
-        var stripped = s.removeprefix("sqlite://")
-        if "?" in stripped:
-            return (String(t"file:{stripped}"), True)
-        return (String(stripped), False)
-    if s.startswith("sqlite:"):
-        var stripped = s.removeprefix("sqlite:")
+    if s.startswith("sqlite://") or s.startswith("sqlite:"):
+        var stripped = s.removeprefix("sqlite://") if s.startswith(
+            "sqlite://"
+        ) else s.removeprefix("sqlite:")
+        if stripped.startswith("file:"):
+            return (String(stripped), True)
         if "?" in stripped:
             return (String(t"file:{stripped}"), True)
         return (String(stripped), False)
