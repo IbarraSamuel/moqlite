@@ -68,8 +68,15 @@ def _destroy_partial_row_struct[
 
 
 @inline(.always)
+def _clamp_col_index(col: Int) -> c_int:
+    if col < 0 or col > Int(Int32.max):
+        return c_int(-1)
+    return c_int(col)
+
+
+@inline(.always)
 def _col_is_null(api: _SqliteApi, stmt: Int, col: Int) -> Bool:
-    return api.column_type(stmt, c_int(col)) == SQLITE_NULL
+    return api.column_type(stmt, _clamp_col_index(col)) == SQLITE_NULL
 
 
 @inline(.always)
@@ -88,19 +95,20 @@ def _copy_blob(bytes: ImmSpan[Byte, _]) -> List[Byte]:
 def _col_bytes[
     origin: ImmOrigin
 ](api: _SqliteApi, stmt: Int, col: Int) -> ImmSpan[Byte, origin]:
-    if _col_is_null(api, stmt, col):
+    var c_col = _clamp_col_index(col)
+    if api.column_type(stmt, c_col) == SQLITE_NULL:
         # SAFETY: Zero-length span never dereferences the dangling pointer.
         return ImmSpan[Byte, origin](
             unsafe_ptr=ImmPointer[Byte, origin].unsafe_dangling(),
             length=0,
         )
-    guard case .some(ptr) = api.column_text(stmt, c_int(col)) else:
+    guard case .some(ptr) = api.column_text(stmt, c_col) else:
         # SAFETY: Zero-length span never dereferences the dangling pointer.
         return ImmSpan[Byte, origin](
             unsafe_ptr=ImmPointer[Byte, origin].unsafe_dangling(),
             length=0,
         )
-    var n = Int(api.column_bytes(stmt, c_int(col)))
+    var n = Int(api.column_bytes(stmt, c_col))
     if n <= 0:
         # SAFETY: Zero-length span never dereferences the dangling pointer.
         return ImmSpan[Byte, origin](
@@ -118,19 +126,20 @@ def _col_bytes[
 def _col_blob_bytes[
     origin: ImmOrigin
 ](api: _SqliteApi, stmt: Int, col: Int) -> ImmSpan[Byte, origin]:
-    if _col_is_null(api, stmt, col):
+    var c_col = _clamp_col_index(col)
+    if api.column_type(stmt, c_col) == SQLITE_NULL:
         # SAFETY: Zero-length span never dereferences the dangling pointer.
         return ImmSpan[Byte, origin](
             unsafe_ptr=ImmPointer[Byte, origin].unsafe_dangling(),
             length=0,
         )
-    guard case .some(ptr) = api.column_blob(stmt, c_int(col)) else:
+    guard case .some(ptr) = api.column_blob(stmt, c_col) else:
         # SAFETY: Zero-length span never dereferences the dangling pointer.
         return ImmSpan[Byte, origin](
             unsafe_ptr=ImmPointer[Byte, origin].unsafe_dangling(),
             length=0,
         )
-    var n = Int(api.column_bytes(stmt, c_int(col)))
+    var n = Int(api.column_bytes(stmt, c_col))
     if n <= 0:
         # SAFETY: Zero-length span never dereferences the dangling pointer.
         return ImmSpan[Byte, origin](
@@ -147,12 +156,13 @@ def _col_blob_bytes[
 def _decode_sql_value(api: _SqliteApi, stmt: Int, col: Int) -> SqlValue:
     """Decode column `col` dynamically into a `SqlValue` matching its SQLite storage class.
     """
-    var ctype = ColumnType.from_raw(api.column_type(stmt, c_int(col)))
+    var c_col = _clamp_col_index(col)
+    var ctype = ColumnType.from_raw(api.column_type(stmt, c_col))
     match ctype:
         case .integer:
-            return SqlValue.integer(api.column_int64(stmt, c_int(col)))
+            return SqlValue.integer(api.column_int64(stmt, c_col))
         case .float:
-            return SqlValue.float(api.column_double(stmt, c_int(col)))
+            return SqlValue.float(api.column_double(stmt, c_col))
         case .text:
             var b = _col_bytes[ImmUntrackedOrigin](api, stmt, col)
             if len(b) == 0:
@@ -605,12 +615,14 @@ struct Row[origin: ImmOrigin](TrivialRegisterPassable):
     @inline(.always)
     def column_type(self, col: Int) -> ColumnType:
         return ColumnType.from_raw(
-            self._api[].column_type(self._stmt, c_int(col))
+            self._api[].column_type(self._stmt, _clamp_col_index(col))
         )
 
     @inline(.always)
     def column_name(self, col: Int) -> StringSpan[Self.origin]:
-        if case .some(p) = self._api[].column_name(self._stmt, c_int(col)):
+        if case .some(p) = self._api[].column_name(
+            self._stmt, _clamp_col_index(col)
+        ):
             # SAFETY: `sqlite3_column_name` returns a NUL-terminated UTF-8
             # string valid for `Self.origin` (the statement's borrow).
             return StringSpan[Self.origin](
@@ -637,7 +649,7 @@ struct Row[origin: ImmOrigin](TrivialRegisterPassable):
 
     @inline(.always)
     def get_int64(self, col: Int) -> Int64:
-        return self._api[].column_int64(self._stmt, c_int(col))
+        return self._api[].column_int64(self._stmt, _clamp_col_index(col))
 
     @inline(.always)
     def get_int(self, col: Int) -> Int:
@@ -651,7 +663,7 @@ struct Row[origin: ImmOrigin](TrivialRegisterPassable):
 
     @inline(.always)
     def get_float64(self, col: Int) -> Float64:
-        return self._api[].column_double(self._stmt, c_int(col))
+        return self._api[].column_double(self._stmt, _clamp_col_index(col))
 
     @inline(.always)
     def get_optional_float64(self, col: Int) -> Optional[Float64]:

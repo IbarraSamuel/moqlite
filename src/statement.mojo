@@ -30,6 +30,7 @@ from .error import SqliteError, _reject_interior_nul
 from .ffi import _SqliteApi, _db_error
 from .row import (
     Row,
+    _clamp_col_index,
     _col_blob_bytes,
     _col_bytes,
     _col_is_null,
@@ -919,7 +920,9 @@ struct Statement[origin: ImmOrigin](Movable):
     @inline(.always)
     def column_name(self, col: Int) -> StringSpan[origin_of(self)]:
         """Borrow the SQL name of result column `col` zero-copy."""
-        if case .some(p) = self._api[].column_name(self._stmt, c_int(col)):
+        if case .some(p) = self._api[].column_name(
+            self._stmt, _clamp_col_index(col)
+        ):
             # SAFETY: `sqlite3_column_name` returns a NUL-terminated UTF-8
             # string valid until the statement is finalized.
             return StringSpan[origin_of(self)](
@@ -940,7 +943,7 @@ struct Statement[origin: ImmOrigin](Movable):
     @inline(.always)
     def column_type(self, col: Int) -> ColumnType:
         return ColumnType.from_raw(
-            self._api[].column_type(self._stmt, c_int(col))
+            self._api[].column_type(self._stmt, _clamp_col_index(col))
         )
 
     @inline(.always)
@@ -949,7 +952,7 @@ struct Statement[origin: ImmOrigin](Movable):
 
     @inline(.always)
     def column_int64(self, col: Int) -> Int64:
-        return self._api[].column_int64(self._stmt, c_int(col))
+        return self._api[].column_int64(self._stmt, _clamp_col_index(col))
 
     @inline(.always)
     def column_int(self, col: Int) -> Int:
@@ -963,7 +966,7 @@ struct Statement[origin: ImmOrigin](Movable):
 
     @inline(.always)
     def column_float64(self, col: Int) -> Float64:
-        return self._api[].column_double(self._stmt, c_int(col))
+        return self._api[].column_double(self._stmt, _clamp_col_index(col))
 
     @inline(.always)
     def column_optional_float64(self, col: Int) -> Optional[Float64]:
