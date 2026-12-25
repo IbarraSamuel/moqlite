@@ -1,9 +1,6 @@
 """Lightweight `Row` view and compile-time reflection row-to-struct decoding."""
 
-from std.builtin.enum_like import EnumLike
-from std.builtin.rebind import downcast
-from std.builtin.tuple import __TupleLike
-from std.builtin.variadics import TypeList
+from ._compat import EnumLike, TypeList, __TupleLike, downcast
 from std.collections import Array, ImmSpan, List
 from std.ffi import CStringSpan, c_int
 from std.memory import ImmPointer, MaybeUninit, Pointer, unsafe_memcpy

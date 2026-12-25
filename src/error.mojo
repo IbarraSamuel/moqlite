@@ -9,15 +9,19 @@ from .constants import (
     SQLITE_CONSTRAINT_NOTNULL,
     SQLITE_CONSTRAINT_PRIMARYKEY,
     SQLITE_CONSTRAINT_UNIQUE,
+    SQLITE_CORRUPT,
     SQLITE_ERROR,
+    SQLITE_INTERRUPT,
     SQLITE_LOCKED,
+    SQLITE_MISMATCH,
     SQLITE_MISUSE,
     SQLITE_OK,
+    SQLITE_RANGE,
     SQLITE_READONLY,
 )
 
 
-struct SqliteError(Equatable, ImplicitlyCopyable, Writable):
+struct SqliteError(Copyable, Equatable, Movable, Writable):
     """Structured error raised by `moqlite` operations.
 
     Captures SQLite's primary result code (`code`), extended result code
@@ -110,6 +114,26 @@ struct SqliteError(Equatable, ImplicitlyCopyable, Writable):
     def is_misuse(self) -> Bool:
         """Return `True` for `SQLITE_MISUSE` errors."""
         return self.code == Int32(SQLITE_MISUSE)
+
+    @inline(.always)
+    def is_interrupt(self) -> Bool:
+        """Return `True` for `SQLITE_INTERRUPT` errors."""
+        return self.code == Int32(SQLITE_INTERRUPT)
+
+    @inline(.always)
+    def is_corrupt(self) -> Bool:
+        """Return `True` for `SQLITE_CORRUPT` errors."""
+        return self.code == Int32(SQLITE_CORRUPT)
+
+    @inline(.always)
+    def is_mismatch(self) -> Bool:
+        """Return `True` for `SQLITE_MISMATCH` errors."""
+        return self.code == Int32(SQLITE_MISMATCH)
+
+    @inline(.always)
+    def is_range(self) -> Bool:
+        """Return `True` for `SQLITE_RANGE` errors."""
+        return self.code == Int32(SQLITE_RANGE)
 
     def write_to(self, mut writer: Some[Writer]):
         writer.write(

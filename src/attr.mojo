@@ -1,6 +1,6 @@
 """Zero-cost `@__annotation(sql_attr....)` schema annotations for `moqlite` struct mapping."""
 
-from std.builtin.rebind import downcast
+from ._compat import downcast
 from std.memory import MutPointer
 
 

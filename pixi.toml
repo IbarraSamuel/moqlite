@@ -43,12 +43,46 @@ default = { solve-group = "default" }
 perno = { features = ["perno"], solve-group = "perno" }
 
 [tasks]
-precompile = "mkdir -p package && mojo precompile src/ -o package/moqlite.mojoc"
+precompile = "mkdir -p package && mojo precompile --Werror src/ -o package/moqlite.mojoc"
 format = "mojo format src/ tests/"
 
-test-core = { cmd = "mojo run -I package tests/test_core.mojo", depends-on = ["precompile"] }
-test-ergonomics = { cmd = "mojo run -I package tests/test_ergonomics.mojo", depends-on = ["precompile"] }
-bench = { cmd = "mojo run -I package tests/bench_sqlite.mojo", depends-on = ["precompile"] }
+test-core = { cmd = "mojo run --Werror -I package tests/test_core.mojo", depends-on = ["precompile"] }
+test-ergonomics = { cmd = "mojo run --Werror -I package tests/test_ergonomics.mojo", depends-on = ["precompile"] }
+bench = { cmd = "mojo run --Werror -I package tests/bench_sqlite.mojo", depends-on = ["precompile"] }
+
+test-compat-audit = """sh -eu -c '
+python3 - << "PY"
+import pathlib, re, sys
+pat = re.compile(
+    r"(std\\.builtin\\b|std\\.sys\\._|\\b_unsafe_get_enum_payload\\b|\\bpop\\.global_alloc\\b)"
+)
+hits = []
+for p in sorted(pathlib.Path("src").rglob("*.mojo")):
+    if "_compat" in p.parts:
+        continue
+    in_doc = False
+    q3 = chr(34) * 3
+    for lineno, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+        s = line.strip()
+        if s.startswith(q3):
+            if s.count(q3) == 1:
+                in_doc = not in_doc
+            continue
+        if in_doc:
+            if q3 in s:
+                in_doc = False
+            continue
+        if s.startswith("#"):
+            continue
+        if pat.search(line):
+            hits.append(f"{p}:{lineno}: {line}")
+if hits:
+    print("ERROR: Private Mojo compiler/stdlib hook leaked outside src/_compat/:", file=sys.stderr)
+    print("\\n".join(hits), file=sys.stderr)
+    sys.exit(1)
+print("OK: All private Mojo hooks are isolated inside src/_compat/.")
+PY
+'"""
 
 tests = { depends-on = [
     "test-core",

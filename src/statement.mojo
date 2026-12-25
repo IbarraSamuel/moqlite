@@ -1,9 +1,12 @@
 """RAII `Statement` wrapper with cached C-ABI calls, variadic binding, and row/struct iterators."""
 
-from std.builtin.enum_like import EnumLike
-from std.builtin.rebind import downcast
-from std.builtin.tuple import __TupleLike
-from std.builtin.variadics import TypeList
+from ._compat import (
+    EnumLike,
+    TypeList,
+    __TupleLike,
+    downcast,
+    optional_payload_ref,
+)
 from std.collections import Array, ImmSpan, List, Span
 from std.ffi import CStringSpan, c_int
 from std.memory import ImmPointer, MutPointer, Pointer, unsafe_memcpy
@@ -36,6 +39,16 @@ from .row import (
     _resolve_struct_column_map,
 )
 from .value import SqlValue, ToSql
+
+
+def _is_byte_span[T: AnyType]() -> Bool:
+    comptime r = reflect[T]
+    comptime if r.base_name() == "Span" or r.base_name() == "ImmSpan":
+        comptime if conforms_to(T, Iterable):
+            comptime IterT = downcast[T, Iterable].IteratorType[ImmAnyOrigin]
+            comptime if conforms_to(IterT, Iterator):
+                return downcast[IterT, Iterator].Element == Byte
+    return False
 
 
 struct _ZeroCopyStringGrabber(Writer):
@@ -561,15 +574,12 @@ struct Statement[origin: ImmOrigin](Movable):
                     var grab = _ZeroCopyStringGrabber()
                     rebind[downcast[T, Writable]](val).write_to(grab)
                     self.bind_text(index, grab.bytes)
-                elif bname == "Span":
-                    comptime assert r.field_count() > 0
-                    comptime FieldT0 = r.field_types()[0]
-                    comptime assert (
-                        "SIMD[DType.uint8, 1]" in reflect[FieldT0].name()
-                    ), (
+                elif bname == "Span" or bname == "ImmSpan":
+                    comptime assert _is_byte_span[T](), (
                         t"moqlite: only Span[Byte] is supported for BLOB"
                         t" binding, got '{r.name()}'"
                     )
+                    comptime assert r.field_count() == 2
                     # SAFETY: `T` is verified above to be `Span[Byte, ...]`,
                     # which has identical layout to `ImmSpan[Byte, ImmUntrackedOrigin]`,
                     # and `bind_blob` copies the bytes before returning.
@@ -584,7 +594,7 @@ struct Statement[origin: ImmOrigin](Movable):
                         self.bind_null(index)
                     else:
                         # SAFETY: `Bool(opt)` is `True`, so discriminant 1 (`some`) is active.
-                        ref pt = opt._unsafe_get_enum_payload[1]()
+                        ref pt = optional_payload_ref(opt)
                         comptime assert conforms_to(type_of(pt), __TupleLike)
                         self.bind(index, pt[0])
                 elif conforms_to(T, ToSql):
@@ -806,14 +816,14 @@ struct Statement[origin: ImmOrigin](Movable):
     ) -> Optional[SqliteError] __accesses(none Self.origin):
         """Return the `SqliteError` captured by the most recent `rows()` iteration, if any.
         """
-        return self._last_iter_error
+        return self._last_iter_error.copy()
 
     @inline(.always)
     def check_error(self) raises SqliteError __accesses(none Self.origin):
         """Raise any `SqliteError` captured during the most recent `rows()` iteration.
         """
-        if case .some(err) = self._last_iter_error:
-            raise err
+        if case .some(ref err) = self._last_iter_error:
+            raise err.copy()
 
     @inline(.always)
     def column_count(self) -> Int:
