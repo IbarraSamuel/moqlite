@@ -5,3 +5,4 @@ package/
 *.db
 *.db-wal
 *.db-shm
+dist-conda/

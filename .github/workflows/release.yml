@@ -1,0 +1,338 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+*"
+  workflow_dispatch:
+    inputs:
+      publish_mojo_forge:
+        description: "Build and publish conda packages to prefix.dev/mojo-forge"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify-version:
+    name: Verify Version Alignment
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify version matches across all 4 manifests and git tag
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+          import tomllib
+
+          SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
+          CONTEXT_HEADER_RE = re.compile(r"^context:\s*(?:#.*)?$")
+          VERSION_KEY_RE = re.compile(r"^\s+version\s*:")
+          VERSION_QUOTED_RE = re.compile(r'^\s+version:\s*"([^"]+)"\s*(?:#.*)?$')
+
+          def read_pixi_versions(path: pathlib.Path) -> dict[str, str]:
+              data = tomllib.loads(path.read_text(encoding="utf-8"))
+              return {
+                  f"{path}:workspace.version": str(data["workspace"]["version"]),
+                  f"{path}:package.version": str(data["package"]["version"]),
+              }
+
+          def read_recipe_version(path: pathlib.Path) -> str:
+              text = path.read_text(encoding="utf-8").replace("\r\n", "\n").replace("\r", "\n")
+              lines = text.split("\n")
+              headers = [i for i, line in enumerate(lines) if CONTEXT_HEADER_RE.match(line)]
+              if len(headers) != 1:
+                  raise SystemExit(f"{path}: expected exactly 1 top-level 'context:' block, found {len(headers)}")
+              start = headers[0] + 1
+              block: list[str] = []
+              for line in lines[start:]:
+                  stripped = line.strip()
+                  if not stripped or stripped.startswith("#"):
+                      continue
+                  if not line[0].isspace():
+                      break
+                  block.append(line)
+
+              key_lines = [line for line in block if VERSION_KEY_RE.match(line)]
+              if len(key_lines) != 1:
+                  raise SystemExit(
+                      f"{path}: expected exactly 1 indented 'version:' entry inside context:, found {len(key_lines)}"
+                  )
+              m = VERSION_QUOTED_RE.match(key_lines[0])
+              if not m:
+                  raise SystemExit(f"{path}: context.version must be double-quoted, got: {key_lines[0]!r}")
+              return m.group(1)
+
+          versions: dict[str, str] = {}
+          versions.update(read_pixi_versions(pathlib.Path("pixi.toml")))
+          versions.update(read_pixi_versions(pathlib.Path("moqlite_perno/pixi.toml")))
+          versions["conda.recipe/recipe.yaml:context.version"] = read_recipe_version(
+              pathlib.Path("conda.recipe/recipe.yaml")
+          )
+          versions["moqlite_perno/conda.recipe/recipe.yaml:context.version"] = read_recipe_version(
+              pathlib.Path("moqlite_perno/conda.recipe/recipe.yaml")
+          )
+
+          for label, ver in versions.items():
+              print(f"{label} = {ver}")
+
+          unique = set(versions.values())
+          if len(unique) != 1:
+              raise SystemExit(f"Version mismatch across manifests: {versions}")
+
+          version = next(iter(unique))
+          if not SEMVER_RE.fullmatch(version):
+              raise SystemExit(f"Invalid semver version: {version!r}")
+
+          ref = os.environ.get("GITHUB_REF", "")
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          if ref.startswith("refs/tags/"):
+              if not ref.startswith("refs/tags/v"):
+                  raise SystemExit(f"Release tag ref must start with 'refs/tags/v', got {ref!r}")
+              tag = ref.removeprefix("refs/tags/")
+              if not tag or "/" in tag or any(ch.isspace() for ch in tag):
+                  raise SystemExit(f"Malformed release tag name: {tag!r}")
+              if ref_name != tag or ref != f"refs/tags/{ref_name}":
+                  raise SystemExit(
+                      f"GITHUB_REF_NAME ({ref_name!r}) does not match GITHUB_REF ({ref!r})"
+                  )
+              expected_tag = f"v{version}"
+              if tag != expected_tag:
+                  raise SystemExit(f"Tag {tag!r} does not match manifest version {expected_tag!r}")
+              print(f"Tag verified: {tag} == v{version}")
+          else:
+              print(f"Non-tag ref ({ref or '<unset>'}); all 6 manifest fields match {version}")
+          PY
+
+  build-conda:
+    name: Build Conda Packages (${{ matrix.os }})
+    needs: [verify-version]
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish_mojo_forge && github.ref == 'refs/heads/main')
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+          - os: ubuntu-24.04
+          - os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: prefix-dev/setup-pixi@v0.11.3
+        with:
+          run-install: false
+          cache: false
+
+      - name: Build moqlite and moqlite-perno conda packages
+        run: |
+          pixi exec rattler-build build \
+            --recipe conda.recipe/recipe.yaml \
+            --recipe moqlite_perno/conda.recipe/recipe.yaml \
+            -c https://conda.modular.com/max \
+            -c https://prefix.dev/mojo-forge \
+            -c conda-forge \
+            --output-dir "$RUNNER_TEMP/dist-conda"
+
+      - name: Inspect .conda archive metadata and payloads
+        env:
+          DIST_DIR: ${{ runner.temp }}/dist-conda
+        run: |
+          python3 - "$DIST_DIR" <<'PY'
+          import io
+          import json
+          import pathlib
+          import re
+          import subprocess
+          import sys
+          import tarfile
+          import tomllib
+          import zipfile
+
+          dist_dir = pathlib.Path(sys.argv[1])
+          expected_ver = tomllib.loads(pathlib.Path("pixi.toml").read_text(encoding="utf-8"))["package"]["version"]
+          all_conda = sorted(dist_dir.rglob("*.conda"))
+          if not all_conda:
+              raise SystemExit(f"No .conda archives found under {dist_dir}")
+
+          comp = [p for p in all_conda if p.name.startswith("moqlite-perno-")]
+          core = [p for p in all_conda if p.name.startswith("moqlite-") and not p.name.startswith("moqlite-perno-")]
+          other = [p for p in all_conda if p not in comp and p not in core]
+          if other:
+              raise SystemExit(f"Unexpected .conda archives: {[str(p) for p in other]}")
+          if len(core) != 1 or len(comp) != 1:
+              raise SystemExit(
+                  f"Expected 1 core moqlite and 1 moqlite-perno .conda, got core={len(core)} comp={len(comp)}: "
+                  f"{[p.name for p in all_conda]}"
+              )
+
+          def zstd_decompress(raw: bytes, label: str) -> bytes:
+              res = subprocess.run(
+                  ["pixi", "exec", "zstd", "-d", "-c"],
+                  input=raw,
+                  capture_output=True,
+                  check=False,
+              )
+              if res.returncode != 0:
+                  stderr = res.stderr.decode("utf-8", errors="replace").strip()
+                  raise SystemExit(f"zstd decompression failed for {label} (exit {res.returncode}): {stderr}")
+              return res.stdout
+
+          def dep_name(spec: str) -> str:
+              return re.split(r"[\s<>=!~]", spec.strip(), maxsplit=1)[0].lower()
+
+          def inspect_archive(path: pathlib.Path, expected_name: str, is_core: bool) -> None:
+              with zipfile.ZipFile(path) as zf:
+                  names = zf.namelist()
+                  info_members = [n for n in names if n.startswith("info-") and n.endswith(".tar.zst")]
+                  pkg_members = [n for n in names if n.startswith("pkg-") and n.endswith(".tar.zst")]
+                  if len(info_members) != 1 or len(pkg_members) != 1:
+                      raise SystemExit(
+                          f"{path.name}: expected 1 info-*.tar.zst and 1 pkg-*.tar.zst, got "
+                          f"info={info_members} pkg={pkg_members}"
+                      )
+                  info_tar = zstd_decompress(zf.read(info_members[0]), f"{path.name}:{info_members[0]}")
+                  pkg_tar = zstd_decompress(zf.read(pkg_members[0]), f"{path.name}:{pkg_members[0]}")
+
+              with tarfile.open(fileobj=io.BytesIO(info_tar), mode="r:") as tf:
+                  members = {m.name.removeprefix("./"): m for m in tf.getmembers()}
+                  for req in ("info/index.json", "info/paths.json"):
+                      if req not in members:
+                          raise SystemExit(f"{path.name}: missing {req} in info archive")
+                  idx = json.loads(tf.extractfile(members["info/index.json"]).read().decode("utf-8"))
+                  paths_doc = json.loads(tf.extractfile(members["info/paths.json"]).read().decode("utf-8"))
+                  paths_files = [entry["_path"] for entry in paths_doc.get("paths", [])]
+
+              with tarfile.open(fileobj=io.BytesIO(pkg_tar), mode="r:") as tf:
+                  payload_files = [m.name.removeprefix("./") for m in tf.getmembers() if m.name.removeprefix("./")]
+
+              if idx.get("name") != expected_name:
+                  raise SystemExit(f"{path.name}: expected name {expected_name!r}, got {idx.get('name')!r}")
+              if idx.get("version") != expected_ver:
+                  raise SystemExit(f"{path.name}: expected version {expected_ver!r}, got {idx.get('version')!r}")
+
+              for src_label, flist in (("paths.json", paths_files), ("payload", payload_files)):
+                  target_mojoc = "lib/mojo/moqlite.mojoc" if is_core else "lib/mojo/moqlite_perno.mojoc"
+                  if target_mojoc not in flist:
+                      raise SystemExit(f"{path.name} ({src_label}): missing {target_mojoc}")
+                  for f in flist:
+                      if f.endswith(".mojo"):
+                          raise SystemExit(f"{path.name} ({src_label}): unexpected .mojo source file: {f}")
+                      if "crashdb" in f or f.endswith("settings.dat"):
+                          raise SystemExit(f"{path.name} ({src_label}): unexpected crashdb artifact: {f}")
+                  if is_core:
+                      for forbidden in ("lib/mojo/perno.mojoc", "lib/mojo/moqlite_perno.mojoc"):
+                          if forbidden in flist:
+                              raise SystemExit(f"{path.name} ({src_label}): forbidden file {forbidden}")
+
+              depends = idx.get("depends", [])
+              print(f"{path.name}: name={idx['name']} version={idx['version']} subdir={idx.get('subdir')} depends={depends}")
+              print(f"  paths_count={len(paths_files)} payload_count={len(payload_files)}")
+
+              if not any(
+                  (d == "mojo-compiler ==1.3.0" or d.startswith("mojo-compiler ==1.3.0 "))
+                  and ".dev" not in d
+                  for d in depends
+              ):
+                  raise SystemExit(f"{path.name}: missing exact non-dev mojo-compiler ==1.3.0 in depends: {depends}")
+
+              libsqlite_deps = [d for d in depends if dep_name(d) == "libsqlite"]
+              if not libsqlite_deps:
+                  raise SystemExit(f"{path.name}: missing libsqlite dependency in {depends}")
+              for d in libsqlite_deps:
+                  if ">=3.40" not in d:
+                      raise SystemExit(f"{path.name}: libsqlite dep missing >=3.40: {d}")
+                  if ">=3.55" in d or "<4.0a0" in d:
+                      raise SystemExit(f"{path.name}: unexpected libsqlite run_exports constraint leaked: {d}")
+
+              dev_forbidden = {"python", "hatchling", "pytest", "uv", "pip", "twine"}
+              if is_core:
+                  forbidden_deps = dev_forbidden | {"perno", "moqlite-perno"}
+              else:
+                  forbidden_deps = dev_forbidden
+                  if not any(
+                      d == f"moqlite =={expected_ver}" or d.startswith(f"moqlite =={expected_ver} ")
+                      for d in depends
+                  ):
+                      raise SystemExit(f"{path.name}: missing moqlite =={expected_ver} in depends: {depends}")
+                  if not any(
+                      d == "perno >=1.3.0,<1.4" or d.startswith("perno >=1.3.0,<1.4 ")
+                      for d in depends
+                  ):
+                      raise SystemExit(f"{path.name}: missing perno >=1.3.0,<1.4 in depends: {depends}")
+
+              bad_deps = [d for d in depends if dep_name(d) in forbidden_deps]
+              if bad_deps:
+                  raise SystemExit(f"{path.name}: forbidden dependencies present: {bad_deps}")
+
+          inspect_archive(core[0], "moqlite", is_core=True)
+          inspect_archive(comp[0], "moqlite-perno", is_core=False)
+          print("All .conda archive checks passed.")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: conda-moqlite-${{ matrix.os }}
+          path: ${{ runner.temp }}/dist-conda/**/*.conda
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-mojo-forge:
+    name: Publish to prefix.dev/mojo-forge
+    needs: [build-conda]
+    if: >-
+      always() && !cancelled() && needs.build-conda.result == 'success' &&
+      (startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish_mojo_forge && github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: prefix-dev/setup-pixi@v0.11.3
+        with:
+          run-install: false
+          cache: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: conda-moqlite-*
+          path: dist-conda
+
+      - name: Verify 6 artifacts and upload via OIDC
+        run: |
+          mapfile -t all_pkgs < <(find dist-conda -type f -name '*.conda' | sort)
+          core_pkgs=()
+          comp_pkgs=()
+          for pkg in "${all_pkgs[@]}"; do
+            base="$(basename "$pkg")"
+            if [[ "$base" == moqlite-perno-*.conda ]]; then
+              comp_pkgs+=("$pkg")
+            elif [[ "$base" == moqlite-*.conda ]]; then
+              core_pkgs+=("$pkg")
+            else
+              echo "Unexpected package artifact: $pkg" >&2
+              exit 1
+            fi
+          done
+          if [[ "${#all_pkgs[@]}" -ne 6 || "${#core_pkgs[@]}" -ne 3 || "${#comp_pkgs[@]}" -ne 3 ]]; then
+            echo "Expected 6 packages (3 core moqlite + 3 moqlite-perno), got total=${#all_pkgs[@]} core=${#core_pkgs[@]} comp=${#comp_pkgs[@]}" >&2
+            printf '  %s\n' "${all_pkgs[@]}" >&2
+            exit 1
+          fi
+          packages=("${core_pkgs[@]}" "${comp_pkgs[@]}")
+          printf 'Uploading %d package(s):\n' "${#packages[@]}"
+          printf '  %s\n' "${packages[@]}"
+          pixi exec rattler-build upload prefix \
+            --channel mojo-forge \
+            --skip-existing \
+            --generate-attestation \
+            "${packages[@]}"

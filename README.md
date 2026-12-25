@@ -12,6 +12,8 @@
 - [Requirements](#requirements)
 - [Installation](#installation)
   - [Pixi (`pixi-build` Git Dependency)](#pixi-pixi-build-git-dependency)
+  - [Conda (`prefix.dev/mojo-forge`)](#conda-prefixdevmojo-forge)
+  - [Optional Async Companion (`moqlite-perno`)](#optional-async-companion-moqlite-perno)
   - [Local Path Dependency](#local-path-dependency)
   - [Build a `.mojoc` Package from Source](#build-a-mojoc-package-from-source)
   - [`libsqlite3` Resolution](#libsqlite3-resolution)
@@ -35,7 +37,7 @@
 
 ## Features
 
-- **Zero per-call `dlsym` overhead**: All `sqlite3_*` C-ABI symbols are resolved **once** on `Database.open()` into an internal `_SqliteApi` function table, avoiding repeated dynamic linker locks and lookups in tight loops.
+- **Zero per-call `dlsym` overhead**: All 46 `sqlite3_*` C-ABI symbols are resolved into an internal `_SqliteApi` function table using `RTLD.NOW | RTLD.LOCAL`. The default `libsqlite3` symbol table is cached **once per process** in a lock-free, zero-TLS atomic BSS slot (avoiding repeated `dlsym` calls on every `Database.open()`), while custom `library_path` connections retain their own `OwnedDLHandle`.
 - **Deterministic RAII lifecycles**: `Database`, `Statement`, `Transaction`, and nested `Savepoint` clean up via `__deinit__` (closing handles, finalizing statements, and automatically rolling back uncommitted transactions/savepoints on scope exit, raised errors, or failed commits), plus explicit `db^.close()` for error-checked shutdown.
 - **Structured `SqliteError` with extended codes**: Every fallible operation raises `SqliteError` capturing primary `code`, `extended_code` (e.g. `SQLITE_CONSTRAINT_UNIQUE`, `SQLITE_CONSTRAINT_FOREIGNKEY`), `operation`, and `message` at the point of failure—preserving error details even across RAII transaction rollbacks, while implicitly converting to Mojo's built-in `Error` in plain `raises` functions.
 - **Compile-time variadic & struct parameter binding**: `db.execute(sql, a, b, c)`, `stmt.bind_all(...)`, `db.execute_struct(sql, val)`, and `db.execute_many_structs(sql, Span(items))` unroll heterogeneous bindings at compile time with zero boxing—including zero-copy `StaticString`/`StringLiteral` binding, allocation-free `StringSpan` binding, and direct `Span[Byte]` BLOB binding.
@@ -105,6 +107,25 @@ Then run your Mojo file against the compiled package:
 ```bash
 mojo run -I /path/to/moqlite/package your_app.mojo
 ```
+
+### Conda (`prefix.dev/mojo-forge`)
+
+Prebuilt `.mojoc` conda packages for `osx-arm64`, `linux-64`, and `linux-aarch64` are configured to publish to [`https://prefix.dev/mojo-forge`](https://prefix.dev/mojo-forge) on release tags:
+
+```toml
+[workspace]
+channels = ["https://conda.modular.com/max", "https://prefix.dev/mojo-forge", "conda-forge"]
+platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
+
+[dependencies]
+mojo-compiler = "==1.3.0"
+moqlite = "==1.3.0"
+libsqlite = ">=3.40"
+```
+
+### Optional Async Companion (`moqlite-perno`)
+
+Core `moqlite` (`src/`) has zero dependency on `perno`. For async fiber offload (`Io.io_blocking`), WAL read/write pooling, and cooperative `StopToken` → `sqlite3_interrupt` cancellation, see the optional companion package [`moqlite-perno`](moqlite_perno/README.md).
 
 ### `libsqlite3` Resolution
 
@@ -578,17 +599,19 @@ def main() raises:
 | Mojo Type | SQLite Storage Class | Bind (`bind` / `bind_all` / `execute`) | Decode (`query_*` / `row.get[T]`) |
 | --- | --- | :---: | :---: |
 | `Int`, `Int64`, `Int32`, `Int16`, `Int8` | `INTEGER` | Yes | Yes |
-| `UInt`, `UInt64`, `UInt32`, `UInt16`, `UInt8` | `INTEGER` | Yes | Yes |
+| `UInt`, `UInt64`, `UInt32`, `UInt16`, `UInt8` | `INTEGER` | Yes (`UInt`/`UInt64 <= Int64.max`; rejects overflow with `SQLITE_MISMATCH`) | Yes (`>= 0` and within width; `UInt`/`UInt64 <= Int64.max`) |
 | `Bool` | `INTEGER` (`0` / `1`) | Yes | Yes |
-| `Float64`, `Float32` | `REAL` | Yes | Yes |
+| `Float64`, `Float32` | `REAL` (or `INTEGER` on decode) | Yes | Yes |
 | `String` | `TEXT` | Yes | Yes |
 | `StaticString`, `StringSpan`, `StringLiteral` | `TEXT` | Yes (zero-alloc; `SQLITE_STATIC` for `StringLiteral` only, `SQLITE_TRANSIENT` for `StringSpan`/`StaticString`) | Zero-copy via `get_str` / `column_str` |
-| `List[Byte]`, `ImmSpan[Byte, _]` | `BLOB` | Yes | `List[Byte]` (zero-copy via `get_blob_bytes` / `column_blob_bytes`) |
+| `List[Byte]`, `Span[Byte, _]`, `ImmSpan[Byte, _]` | `BLOB` | Yes | `List[Byte]` (zero-copy via `get_blob_bytes` / `column_blob_bytes`) |
 | `Optional[T]` (any supported `T`) | `T` or `NULL` | Yes | Yes |
 | `Null`, `NoneType` (bare literal `None` fails; use `Null()` or `NoneType()`) | `NULL` | Yes | — |
 | `SqlValue` | Any of the 5 storage classes | Yes | Yes (`row.get_value`, `query_all[SqlValue]`) |
 | Custom `ToSql` / `FromSql` types | Defined by `to_sql()` / `from_sql()` | Yes (`ToSql`) | Yes (`FromSql`) |
 | `Tuple[T0, T1, ...]` | Multi-column positional row | — | Yes (`query_*[Tuple[...]]`, `row.as_tuple`) |
+
+> **Strict decoding & binding:** Typed decoding (`query_*`, `row.get[T]`, `as_struct*`, `as_tuple`) strictly validates column bounds (`SQLITE_RANGE`), SQLite storage class, and exact numeric min/max bounds (`SQLITE_MISMATCH`)—no silent `"abc" -> 0` coercion, narrowing truncation, or negative-to-unsigned wrap. `Float64`/`Float32` accept both `REAL` and `INTEGER` storage classes; `String` requires `TEXT` and `List[Byte]` requires `BLOB`. Dynamic or permissive reads remain available via `SqlValue` and low-level `Row.get_*` / `Statement.column_*` accessors.
 
 ---
 
@@ -596,14 +619,14 @@ def main() raises:
 
 Benchmark suite: [`tests/bench_sqlite.mojo`](tests/bench_sqlite.mojo) — **50,000 rows** in an in-memory SQLite database (`id INTEGER PRIMARY KEY`, `serial INTEGER`, `name TEXT`, `price REAL`).
 
-Median of 7 runs on **Apple M1** (macOS, Mojo `1.3.0.dev2026120105`, `libsqlite 3.54.1`):
+Single run via `pixi run bench` on **Linux x86_64** (Ubuntu 24.04.5 LTS, Mojo `1.3.0 (421b1046)`, `libsqlite 3.55.0`, `-O3`):
 
-| Workload (50,000 rows) | Median Time | Throughput | Per-Row Latency |
+| Workload (50,000 rows) | Time | Throughput | Per-Row Latency |
 | --- | ---: | ---: | ---: |
-| **Insert** (prepared reuse + `SQLITE_STATIC` + RAII tx) | **13.48 ms** | **3.71M rows/s** | ~270 ns/row |
-| **Manual scan** (`step()` + `column_int64` + zero-copy `column_str`) | **5.87 ms** | **8.52M rows/s** | ~117 ns/row |
-| **Positional reflection** (`query_all[BenchRow]`, owned `List[BenchRow]`) | **11.27 ms** | **4.44M rows/s** | ~225 ns/row |
-| **By-name reflection** (`query_all_by_name[BenchRow]`, reordered columns) | **11.51 ms** | **4.34M rows/s** | ~230 ns/row |
+| **Insert** (prepared reuse + `SQLITE_STATIC` + RAII tx) | **14.27 ms** | **3.50M rows/s** | ~285 ns/row |
+| **Manual scan** (`step()` + `column_int64` + zero-copy `column_str`) | **5.97 ms** | **8.38M rows/s** | ~119 ns/row |
+| **Positional reflection** (`query_all[BenchRow]`, owned `List[BenchRow]`) | **15.56 ms** | **3.21M rows/s** | ~311 ns/row |
+| **By-name reflection** (`query_all_by_name[BenchRow]`, reordered columns) | **14.25 ms** | **3.51M rows/s** | ~285 ns/row |
 
 Reproduce locally:
 
@@ -613,9 +636,9 @@ pixi run bench
 
 ### Why `moqlite` Is Fast
 
-1. **Cached C-ABI function table (`_SqliteApi`)**: Every `sqlite3_*` symbol is looked up once when opening the connection and invoked via direct C function pointers (`def(*a: *T) thin abi("C") -> Ret`), eliminating per-call `dlsym` + dynamic linker lock overhead.
+1. **Cached C-ABI function table (`_SqliteApi`)**: All 46 `sqlite3_*` symbols are resolved once per process into a lock-free atomic BSS cache for the default `libsqlite3` (and once per connection for custom `library_path`), then invoked via direct C function pointers (`def(*a: *T) thin abi("C") -> Ret`), eliminating per-call `dlsym` + dynamic linker lock overhead.
 2. **Compile-time unrolled binding & decoding**: `bind_all(*args)` and struct reflection use `comptime for` + `reflect[T]`, emitting straight-line typed C calls with zero runtime type dispatch or boxing.
-3. **One-time column map for by-name queries**: `query_all_by_name[T]` resolves SQL column names into a stack-allocated `Array[Int, field_count]` once on the first row—making by-name decoding within ~2% of positional decoding across 50,000 rows.
+3. **One-time column map for by-name queries**: `query_all_by_name[T]` resolves SQL column names into a stack-allocated `Array[Int, field_count]` once on the first row—matching positional decoding throughput across 50,000 rows.
 4. **In-place `MaybeUninit[T]` struct construction**: Fields are written directly into uninitialized struct storage without intermediate dictionaries, tuples, or default-construction + overwrite passes.
 5. **Origin-tracked zero-copy views & `__accesses(...)` contracts**: `column_str`, `column_bytes`, `column_blob_bytes`, and their `Row` equivalents wrap SQLite's internal pointers directly in `StringSpan` / `ImmSpan[Byte, origin]` with zero allocation, while `__accesses(...)` contracts refine read/no-access exclusivity on `Statement`, `Row`, `RowIter`, and `MappedRowReader`.
 
@@ -629,14 +652,15 @@ All public symbols are re-exported from the top-level `moqlite` module:
 
 | Type | Key Methods |
 | --- | --- |
-| `Database` | `open(url, options)`, `open_in_memory()`, `close()`, `exec(sql)`, `prepare(sql)`, `execute(sql, *args)`, `execute_struct`, `execute_many_structs`, `query_all[T]`, `query_all_by_name[T]`, `query_one[T]`, `query_one_by_name[T]`, `query_opt[T]`, `query_opt_by_name[T]`, `query_scalar[T]`, `transaction(mode)`, `savepoint(name)`, `begin_immediate()`, `commit()`, `rollback()`, `table_exists(name)`, `wal_checkpoint(mode, db_name)`, `backup_to(dest)`, `interrupt()`, `last_insert_rowid()`, `changes()`, `total_changes()`, `in_transaction()`, `errcode()`, `extended_errcode()`, `errmsg()`, `sqlite_version()` |
-| `Transaction[origin]` | `commit()`, `rollback()`, `savepoint(name)`, `exec(sql)`, `prepare(sql)`, `execute(sql, *args)`, `execute_struct`, `execute_many_structs`, `query_all[T]`, `query_all_by_name[T]`, `query_one[T]`, `query_one_by_name[T]`, `query_opt[T]`, `query_opt_by_name[T]`, `query_scalar[T]`, `last_insert_rowid()`, `changes()`, `total_changes()`, `errcode()`, `extended_errcode()`, `errmsg()` |
-| `Savepoint[origin]` | `release()`, `commit()`, `rollback()`, `savepoint(name)`, `exec(sql)`, `prepare(sql)`, `execute(sql, *args)`, `execute_struct`, `execute_many_structs`, `query_*`, `last_insert_rowid()`, `changes()`, `total_changes()`, `errcode()`, `extended_errcode()`, `errmsg()` |
-| `Statement[origin]` | `reset()`, `clear_bindings()`, `parameter_count()`, `parameter_index(name)`, `is_readonly()`, `is_busy()`, `expanded_sql()`, `bind[T](idx, val)`, `bind_all(*args)`, `bind_named(name, val)`, `bind_struct(val, strict)`, `execute_many_structs(items, strict)`, `bind_int64`, `bind_int`, `bind_float64`, `bind_bool`, `bind_null`, `bind_text`, `bind_blob`, `bind_optional_int64`, `bind_optional_text`, `unsafe_bind_text_static`, `unsafe_bind_blob_static`, `step()`, `run()`, `try_next()`, `try_next_as[T]()`, `row()`, `rows()`, `rows_by_name[T]()`, `last_error()`, `check_error()`, `column_count()`, `column_name(col)`, `column_names()`, `column_type(col)`, `column_is_null(col)`, `column_value(col)`, `column_int64`, `column_int`, `column_float64`, `column_bool`, `column_str`, `column_bytes`, `column_text`, `column_blob_bytes`, `column_blob`, `column_optional_int64`, `column_optional_text`, `query_all[T]`, `query_all_by_name[T]`, `query_one[T]`, `query_one_by_name[T]`, `query_opt[T]`, `query_opt_by_name[T]`, `query_scalar[T]` |
+| `Database` | `open(url, options)`, `open_in_memory()`, `close()`, `exec(sql)`, `prepare(sql)`, `execute(sql, *args)`, `execute_struct`, `execute_many_structs`, `query_all[T]`, `query_all_by_name[T]`, `query_one[T]`, `query_one_by_name[T]`, `query_opt[T]`, `query_opt_by_name[T]`, `query_scalar[T]`, `transaction(mode)`, `savepoint(name)`, `begin_immediate()`, `commit()`, `rollback()`, `set_busy_timeout(ms)`, `vacuum()`, `optimize()`, `integrity_check()`, `table_exists(name)`, `wal_checkpoint(mode, db_name)`, `backup_to(dest, *, src_name, dest_name, pages_per_step=-1)`, `raw_handle()`, `interrupt_handle()`, `interrupt()`, `last_insert_rowid()`, `changes()`, `total_changes()`, `changes64()`, `total_changes64()`, `in_transaction()`, `errcode()`, `extended_errcode()`, `errmsg()`, `sqlite_version()` |
+| `InterruptHandle` | `is_valid()`, `interrupt()` (`Defaultable, Equatable, TrivialRegisterPassable` handle returned by `Database.interrupt_handle()` for cross-thread `sqlite3_interrupt`) |
+| `Transaction[origin]` | `commit()`, `rollback()`, `savepoint(name)`, `exec(sql)`, `prepare(sql)`, `execute(sql, *args)`, `execute_struct`, `execute_many_structs`, `query_all[T]`, `query_all_by_name[T]`, `query_one[T]`, `query_one_by_name[T]`, `query_opt[T]`, `query_opt_by_name[T]`, `query_scalar[T]`, `last_insert_rowid()`, `changes()`, `total_changes()`, `changes64()`, `total_changes64()`, `errcode()`, `extended_errcode()`, `errmsg()` |
+| `Savepoint[origin]` | `release()`, `commit()`, `rollback()`, `savepoint(name)`, `exec(sql)`, `prepare(sql)`, `execute(sql, *args)`, `execute_struct`, `execute_many_structs`, `query_*`, `last_insert_rowid()`, `changes()`, `total_changes()`, `changes64()`, `total_changes64()`, `errcode()`, `extended_errcode()`, `errmsg()` |
+| `Statement[origin]` | `reset()`, `clear_bindings()`, `parameter_count()`, `parameter_index(name)`, `is_readonly()`, `is_busy()`, `expanded_sql()`, `sql()`, `bind[T](idx, val)`, `bind_all(*args)`, `bind_named(name, val)`, `bind_struct(val, strict)`, `execute_many_structs(items, strict)`, `bind_int64`, `bind_int`, `bind_float64`, `bind_bool`, `bind_null`, `bind_text`, `bind_blob`, `bind_optional_int64`, `bind_optional_text`, `unsafe_bind_text_static`, `unsafe_bind_blob_static`, `step()`, `run()`, `try_next()`, `try_next_as[T]()`, `row()`, `rows()`, `rows_by_name[T]()`, `last_error()`, `check_error()`, `column_count()`, `column_name(col)`, `column_names()`, `column_type(col)`, `column_is_null(col)`, `column_value(col)`, `column_int64`, `column_int`, `column_float64`, `column_bool`, `column_str`, `column_bytes`, `column_text`, `column_blob_bytes`, `column_blob`, `column_optional_int64`, `column_optional_float64`, `column_optional_bool`, `column_optional_text`, `column_optional_blob`, `query_all[T]`, `query_all_by_name[T]`, `query_one[T]`, `query_one_by_name[T]`, `query_opt[T]`, `query_opt_by_name[T]`, `query_scalar[T]` |
 | `Row[origin]` | `column_count()`, `column_type(col)`, `column_name(col)`, `column_index(name)`, `is_null(col)`, `get_int64`, `get_int`, `get_float64`, `get_bool`, `get_str`, `get_text`, `get_bytes`, `get_blob_bytes`, `get_blob`, `get_optional_int64`, `get_optional_float64`, `get_optional_bool`, `get_optional_text`, `get_value(col\|name)`, `get[T](col\|name)`, `as_tuple[T]()`, `as_struct[T]()`, `as_struct_by_name[T]()` |
 | `RowIter` / `MappedRowReader` | Streaming row iterator (`stmt.rows()`, with `error()` / `check()`) and one-time column-mapped struct reader (`stmt.rows_by_name[T]()`, with `try_next()`) |
 | `SqlValue` / `ToSql` / `FromSql` | Dynamic 5-class SQLite union (`null`, `integer`, `float`, `text`, `blob`) and opt-in conversion traits for custom Mojo types |
-| `SqliteError` | Structured error (`code`, `extended_code`, `operation`, `message`) with `is_constraint()`, `is_unique_violation()`, `is_foreign_key_violation()`, `is_not_null_violation()`, `is_busy()`, `is_readonly()`, `is_misuse()` |
+| `SqliteError` | Structured error (`Copyable, Equatable, Movable, Writable`; `code`, `extended_code`, `operation`, `message`) with `is_constraint()`, `is_unique_violation()`, `is_foreign_key_violation()`, `is_not_null_violation()`, `is_busy()`, `is_readonly()`, `is_misuse()`, `is_interrupt()`, `is_corrupt()` (`SQLITE_CORRUPT` only), `is_mismatch()`, `is_range()` |
 
 ### Configuration, Annotations & Constants
 
@@ -653,7 +677,7 @@ All public symbols are re-exported from the top-level `moqlite` module:
   - `@__annotation(sql_attr.column("sql_col_name"))` — map a struct field to a different SQL column name during by-name decoding
   - `@__annotation(sql_attr.skip)` — exclude a `Defaultable` field from SQL decoding
 - **Null sentinel**: `Null()`
-- **Result code constants**: `SQLITE_OK`, `SQLITE_ERROR`, `SQLITE_PERM`, `SQLITE_ABORT`, `SQLITE_BUSY`, `SQLITE_LOCKED`, `SQLITE_NOMEM`, `SQLITE_READONLY`, `SQLITE_INTERRUPT`, `SQLITE_CORRUPT`, `SQLITE_FULL`, `SQLITE_CANTOPEN`, `SQLITE_TOOBIG`, `SQLITE_CONSTRAINT`, `SQLITE_MISMATCH`, `SQLITE_MISUSE`, `SQLITE_ROW`, `SQLITE_DONE`, plus extended codes (`SQLITE_CONSTRAINT_UNIQUE`, `SQLITE_CONSTRAINT_PRIMARYKEY`, `SQLITE_CONSTRAINT_FOREIGNKEY`, `SQLITE_CONSTRAINT_NOTNULL`, `SQLITE_CONSTRAINT_CHECK`, `SQLITE_CONSTRAINT_TRIGGER`, `SQLITE_CONSTRAINT_ROWID`, `SQLITE_BUSY_RECOVERY`, `SQLITE_BUSY_SNAPSHOT`, `SQLITE_READONLY_RECOVERY`, `SQLITE_READONLY_CANTLOCK`, `SQLITE_READONLY_DBMOVED`)
+- **Result code constants**: `SQLITE_OK`, `SQLITE_ERROR`, `SQLITE_PERM`, `SQLITE_ABORT`, `SQLITE_BUSY`, `SQLITE_LOCKED`, `SQLITE_NOMEM`, `SQLITE_READONLY`, `SQLITE_INTERRUPT`, `SQLITE_IOERR`, `SQLITE_CORRUPT`, `SQLITE_FULL`, `SQLITE_CANTOPEN`, `SQLITE_SCHEMA`, `SQLITE_TOOBIG`, `SQLITE_CONSTRAINT`, `SQLITE_MISMATCH`, `SQLITE_MISUSE`, `SQLITE_AUTH`, `SQLITE_FORMAT`, `SQLITE_RANGE`, `SQLITE_NOTADB`, `SQLITE_ROW`, `SQLITE_DONE`, plus extended codes (`SQLITE_CONSTRAINT_UNIQUE`, `SQLITE_CONSTRAINT_PRIMARYKEY`, `SQLITE_CONSTRAINT_FOREIGNKEY`, `SQLITE_CONSTRAINT_NOTNULL`, `SQLITE_CONSTRAINT_CHECK`, `SQLITE_CONSTRAINT_TRIGGER`, `SQLITE_CONSTRAINT_ROWID`, `SQLITE_BUSY_RECOVERY`, `SQLITE_BUSY_SNAPSHOT`, `SQLITE_READONLY_RECOVERY`, `SQLITE_READONLY_CANTLOCK`, `SQLITE_READONLY_DBMOVED`)
 
 ---
 
@@ -667,12 +691,16 @@ pixi install
 # Precompile package/moqlite.mojoc
 pixi run precompile
 
-# Run full test suite (core + ergonomics)
-pixi run tests
+# Run full core verification (tests, alloc_spy, mojoc consumer, compat audit, compile-fail, doc tests)
+pixi run test-all
 
-# Run individual test suites
-pixi run test-core
-pixi run test-ergonomics
+# Run sanitizers & pixi-build verification
+pixi run test-asan
+pixi run test-tsan
+pixi run test-pixi-build
+
+# Run optional moqlite-perno companion suite (tests, docs, mojoc, pixi-build, ASan, TSan)
+pixi run -e perno test-perno-all
 
 # Run throughput benchmarks
 pixi run bench
@@ -685,20 +713,52 @@ pixi run format
 
 ```text
 moqlite/
+├── .github/workflows/
+│   ├── ci.yml                               # Format, core/perno matrices, sanitizers & conda verification
+│   └── release.yml                          # Version/tag check, 3-platform build & OIDC prefix.dev upload
+├── conda.recipe/
+│   └── recipe.yaml                          # Core moqlite conda recipe (rattler-build)
+├── moqlite_perno/                           # Optional async companion package (moqlite-perno)
+│   ├── README.md
+│   ├── pixi.toml
+│   ├── conda.recipe/
+│   │   └── recipe.yaml
+│   └── moqlite_perno/
+│       ├── __init__.mojo
+│       ├── cancel.mojo
+│       ├── database.mojo
+│       ├── error.mojo
+│       └── pool.mojo
 ├── src/
-│   ├── __init__.mojo     # Public package exports
-│   ├── ffi.mojo          # Cached C-ABI symbol table (_SqliteApi) & libsqlite3 loader
-│   ├── constants.mojo    # SQLite constants, enums, OpenOptions, CheckpointResult, Null
-│   ├── error.mojo        # Structured SqliteError with primary & extended codes
-│   ├── value.mojo        # Dynamic SqlValue union & ToSql/FromSql traits
-│   ├── database.mojo     # Database connection, RAII Transaction & nested Savepoint
-│   ├── statement.mojo    # Statement binding, bind_struct, stepping, try_next & readers
-│   ├── row.mojo          # Row zero-copy view, Tuple & compile-time struct reflection
-│   └── attr.mojo         # @__annotation(sql_attr.column / sql_attr.skip)
-└── tests/
-    ├── test_core.mojo        # Core FFI, types, BLOBs, reuse, named params, FK cascade
-    ├── test_ergonomics.mojo  # Variadic bind, reflection, RowIter, RAII rollback/commit
-    └── bench_sqlite.mojo     # 50,000-row insert/scan/reflection benchmark
+│   ├── __init__.mojo                        # Public package exports
+│   ├── _compat/
+│   │   └── __init__.mojo                    # Isolated private stdlib/compiler & atomic BSS slot helpers
+│   ├── attr.mojo                            # @__annotation(sql_attr.column / sql_attr.skip)
+│   ├── constants.mojo                       # SQLite constants, enums, OpenOptions, CheckpointResult, Null
+│   ├── database.mojo                        # Database, InterruptHandle, RAII Transaction & Savepoint
+│   ├── error.mojo                           # Structured SqliteError with primary & extended codes
+│   ├── ffi.mojo                             # Cached 46-symbol _SqliteApi table & libsqlite3 loader
+│   ├── row.mojo                             # Strict decoding, Row zero-copy view, Tuple & struct reflection
+│   ├── statement.mojo                       # Statement binding, bind_struct, stepping, try_next & readers
+│   └── value.mojo                           # Dynamic SqlValue union & ToSql/FromSql traits
+├── tests/
+│   ├── bench_sqlite.mojo                    # 50,000-row insert/scan/reflection benchmark
+│   ├── compile_fail/                        # Negative compile-time safety fixtures & runner.mojo
+│   ├── support/                             # alloc_spy.c, alloc_spy_guard.mojo, spoofed_types.mojo
+│   ├── test_alloc_spy.mojo                  # Zero-allocation hot-loop verification
+│   ├── test_core.mojo                       # Core FFI, lifecycle, WAL, maintenance & backup tests
+│   ├── test_docs.mojo                       # README.md & moqlite_perno/README.md fenced snippet compiler
+│   ├── test_ergonomics.mojo                 # Variadic bind, reflection, RowIter, RAII rollback/commit
+│   ├── test_hardening.mojo                  # NUL/comment/bounds/corruption/leak-soak hardening tests
+│   ├── test_mojoc_consumer.mojo             # Standalone core moqlite.mojoc consumer test
+│   ├── test_mojoc_perno_consumer.mojo       # Standalone moqlite_perno.mojoc consumer test
+│   ├── test_perno_async.mojo                # AsyncDatabase, AsyncPool, StopToken interrupt & DST tests
+│   ├── test_reflection_and_ergonomics.mojo  # Extended reflection, Tuple, bind_struct & reset tests
+│   ├── test_transactions_and_concurrency.mojo # Savepoints, auto-rollback, WAL concurrency & TSan tests
+│   └── test_types_and_codec.mojo            # Strict numeric/storage-class codec & UTF-8/BLOB tests
+├── CHANGELOG.md
+├── pixi.toml
+└── pixi.lock
 ```
 
 ---

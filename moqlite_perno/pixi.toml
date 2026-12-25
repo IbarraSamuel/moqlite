@@ -29,7 +29,6 @@ extra-args = ["--Werror"]
 mojo-compiler = "==1.3.0"
 moqlite = { path = ".." }
 perno = { git = "https://github.com/IbarraSamuel/perno", tag = "v1.3.2" }
-libsqlite = ">=3.40"
 
 [package.run-dependencies]
 moqlite = { path = ".." }

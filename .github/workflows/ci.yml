@@ -1,0 +1,260 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+      - "fix/**"
+      - "ci/**"
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  format:
+    name: Format
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: prefix-dev/setup-pixi@v0.11.3
+        with:
+          cache: true
+          cache-key: pixi-core-
+
+      - name: Check Mojo formatting
+        run: pixi run format && git diff --exit-code
+
+  core:
+    name: Core (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ensure clang is installed (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang
+          fi
+
+      - uses: prefix-dev/setup-pixi@v0.11.3
+        with:
+          cache: true
+          cache-key: pixi-core-
+
+      - name: Run core tests, alloc_spy, mojoc, compat audit, compile-fail, and doc tests
+        run: pixi run test-all
+
+      - name: Run AddressSanitizer / LeakSanitizer
+        if: matrix.os != 'ubuntu-24.04-arm'
+        run: pixi run test-asan
+
+      - name: Run ThreadSanitizer
+        if: matrix.os != 'ubuntu-24.04-arm'
+        run: pixi run test-tsan
+
+      - name: Verify core pixi-build package
+        run: pixi run test-pixi-build
+
+  perno-companion:
+    name: moqlite-perno (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: prefix-dev/setup-pixi@v0.11.3
+        with:
+          environments: perno
+          cache: true
+          cache-key: pixi-perno-
+
+      - name: Run full moqlite-perno suite (including ASan and TSan)
+        if: matrix.os != 'ubuntu-24.04-arm'
+        run: pixi run -e perno test-perno-all
+
+      - name: Run moqlite-perno non-sanitizer suite (ARM64)
+        if: matrix.os == 'ubuntu-24.04-arm'
+        run: |
+          pixi run -e perno test-perno
+          pixi run -e perno test-perno-docs
+          pixi run -e perno test-mojoc-perno
+          pixi run -e perno test-perno-pixi-build
+
+  package:
+    name: Conda Packages (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: prefix-dev/setup-pixi@v0.11.3
+        with:
+          run-install: false
+          cache: false
+
+      - name: Build moqlite and moqlite-perno conda packages
+        run: |
+          pixi exec rattler-build build \
+            --recipe conda.recipe/recipe.yaml \
+            --recipe moqlite_perno/conda.recipe/recipe.yaml \
+            -c https://conda.modular.com/max \
+            -c https://prefix.dev/mojo-forge \
+            -c conda-forge \
+            --output-dir "$RUNNER_TEMP/dist-conda"
+
+      - name: Inspect .conda archive metadata and payloads
+        env:
+          DIST_DIR: ${{ runner.temp }}/dist-conda
+        run: |
+          python3 - "$DIST_DIR" <<'PY'
+          import io
+          import json
+          import pathlib
+          import re
+          import subprocess
+          import sys
+          import tarfile
+          import tomllib
+          import zipfile
+
+          dist_dir = pathlib.Path(sys.argv[1])
+          expected_ver = tomllib.loads(pathlib.Path("pixi.toml").read_text(encoding="utf-8"))["package"]["version"]
+          all_conda = sorted(dist_dir.rglob("*.conda"))
+          if not all_conda:
+              raise SystemExit(f"No .conda archives found under {dist_dir}")
+
+          comp = [p for p in all_conda if p.name.startswith("moqlite-perno-")]
+          core = [p for p in all_conda if p.name.startswith("moqlite-") and not p.name.startswith("moqlite-perno-")]
+          other = [p for p in all_conda if p not in comp and p not in core]
+          if other:
+              raise SystemExit(f"Unexpected .conda archives: {[str(p) for p in other]}")
+          if len(core) != 1 or len(comp) != 1:
+              raise SystemExit(
+                  f"Expected 1 core moqlite and 1 moqlite-perno .conda, got core={len(core)} comp={len(comp)}: "
+                  f"{[p.name for p in all_conda]}"
+              )
+
+          def zstd_decompress(raw: bytes, label: str) -> bytes:
+              res = subprocess.run(
+                  ["pixi", "exec", "zstd", "-d", "-c"],
+                  input=raw,
+                  capture_output=True,
+                  check=False,
+              )
+              if res.returncode != 0:
+                  stderr = res.stderr.decode("utf-8", errors="replace").strip()
+                  raise SystemExit(f"zstd decompression failed for {label} (exit {res.returncode}): {stderr}")
+              return res.stdout
+
+          def dep_name(spec: str) -> str:
+              return re.split(r"[\s<>=!~]", spec.strip(), maxsplit=1)[0].lower()
+
+          def inspect_archive(path: pathlib.Path, expected_name: str, is_core: bool) -> None:
+              with zipfile.ZipFile(path) as zf:
+                  names = zf.namelist()
+                  info_members = [n for n in names if n.startswith("info-") and n.endswith(".tar.zst")]
+                  pkg_members = [n for n in names if n.startswith("pkg-") and n.endswith(".tar.zst")]
+                  if len(info_members) != 1 or len(pkg_members) != 1:
+                      raise SystemExit(
+                          f"{path.name}: expected 1 info-*.tar.zst and 1 pkg-*.tar.zst, got "
+                          f"info={info_members} pkg={pkg_members}"
+                      )
+                  info_tar = zstd_decompress(zf.read(info_members[0]), f"{path.name}:{info_members[0]}")
+                  pkg_tar = zstd_decompress(zf.read(pkg_members[0]), f"{path.name}:{pkg_members[0]}")
+
+              with tarfile.open(fileobj=io.BytesIO(info_tar), mode="r:") as tf:
+                  members = {m.name.removeprefix("./"): m for m in tf.getmembers()}
+                  for req in ("info/index.json", "info/paths.json"):
+                      if req not in members:
+                          raise SystemExit(f"{path.name}: missing {req} in info archive")
+                  idx = json.loads(tf.extractfile(members["info/index.json"]).read().decode("utf-8"))
+                  paths_doc = json.loads(tf.extractfile(members["info/paths.json"]).read().decode("utf-8"))
+                  paths_files = [entry["_path"] for entry in paths_doc.get("paths", [])]
+
+              with tarfile.open(fileobj=io.BytesIO(pkg_tar), mode="r:") as tf:
+                  payload_files = [m.name.removeprefix("./") for m in tf.getmembers() if m.name.removeprefix("./")]
+
+              if idx.get("name") != expected_name:
+                  raise SystemExit(f"{path.name}: expected name {expected_name!r}, got {idx.get('name')!r}")
+              if idx.get("version") != expected_ver:
+                  raise SystemExit(f"{path.name}: expected version {expected_ver!r}, got {idx.get('version')!r}")
+
+              all_files = [("paths.json", paths_files), ("payload", payload_files)]
+              target_mojoc = "lib/mojo/moqlite.mojoc" if is_core else "lib/mojo/moqlite_perno.mojoc"
+              for src_label, flist in all_files:
+                  if target_mojoc not in flist:
+                      raise SystemExit(f"{path.name} ({src_label}): missing {target_mojoc}")
+                  for f in flist:
+                      if f.endswith(".mojo"):
+                          raise SystemExit(f"{path.name} ({src_label}): unexpected .mojo source file: {f}")
+                      if "crashdb" in f or f.endswith("settings.dat"):
+                          raise SystemExit(f"{path.name} ({src_label}): unexpected crashdb artifact: {f}")
+                  if is_core:
+                      for forbidden in ("lib/mojo/perno.mojoc", "lib/mojo/moqlite_perno.mojoc"):
+                          if forbidden in flist:
+                              raise SystemExit(f"{path.name} ({src_label}): forbidden file {forbidden}")
+
+              depends = idx.get("depends", [])
+              print(f"{path.name}: name={idx['name']} version={idx['version']} subdir={idx.get('subdir')} depends={depends}")
+              print(f"  paths_count={len(paths_files)} payload_count={len(payload_files)}")
+
+              if not any(
+                  (d == "mojo-compiler ==1.3.0" or d.startswith("mojo-compiler ==1.3.0 "))
+                  and ".dev" not in d
+                  for d in depends
+              ):
+                  raise SystemExit(f"{path.name}: missing exact non-dev mojo-compiler ==1.3.0 in depends: {depends}")
+
+              libsqlite_deps = [d for d in depends if dep_name(d) == "libsqlite"]
+              if not libsqlite_deps:
+                  raise SystemExit(f"{path.name}: missing libsqlite dependency in {depends}")
+              for d in libsqlite_deps:
+                  if ">=3.40" not in d:
+                      raise SystemExit(f"{path.name}: libsqlite dep missing >=3.40: {d}")
+                  if ">=3.55" in d or "<4.0a0" in d:
+                      raise SystemExit(f"{path.name}: unexpected libsqlite run_exports constraint leaked: {d}")
+
+              dev_forbidden = {"python", "hatchling", "pytest", "uv", "pip", "twine"}
+              if is_core:
+                  forbidden_deps = dev_forbidden | {"perno", "moqlite-perno"}
+              else:
+                  forbidden_deps = dev_forbidden
+                  if not any(
+                      d == f"moqlite =={expected_ver}" or d.startswith(f"moqlite =={expected_ver} ")
+                      for d in depends
+                  ):
+                      raise SystemExit(f"{path.name}: missing moqlite =={expected_ver} in depends: {depends}")
+                  if not any(
+                      d == "perno >=1.3.0,<1.4" or d.startswith("perno >=1.3.0,<1.4 ")
+                      for d in depends
+                  ):
+                      raise SystemExit(f"{path.name}: missing perno >=1.3.0,<1.4 in depends: {depends}")
+
+              bad_deps = [d for d in depends if dep_name(d) in forbidden_deps]
+              if bad_deps:
+                  raise SystemExit(f"{path.name}: forbidden dependencies present: {bad_deps}")
+
+          inspect_archive(core[0], "moqlite", is_core=True)
+          inspect_archive(comp[0], "moqlite-perno", is_core=False)
+          print("All .conda archive checks passed.")
+          PY
