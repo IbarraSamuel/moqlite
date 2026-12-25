@@ -1,0 +1,47 @@
+[workspace]
+name = "moqlite_perno"
+version = "1.3.0"
+authors = ["Samuel Ibarra <ing.samuelibarra@gmail.com>"]
+channels = ["https://conda.modular.com/max/", "conda-forge"]
+platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
+preview = ["pixi-build"]
+
+[package]
+name = "moqlite-perno"
+version = "1.3.0"
+description = "Optional async SQLite3 companion package for moqlite powered by Perno io_blocking and cooperative StopToken cancellation."
+license = "MIT"
+homepage = "https://github.com/IbarraSamuel/moqlite"
+repository = "https://github.com/IbarraSamuel/moqlite"
+documentation = "https://github.com/IbarraSamuel/moqlite/tree/main/moqlite_perno"
+readme = "README.md"
+
+[package.build]
+backend = { name = "pixi-build-mojo", version = ">=0.3.0,<1" }
+
+[package.build.config.pkg]
+name = "moqlite_perno"
+path = "moqlite_perno"
+format = "precompiled"
+extra-args = ["--Werror"]
+
+[package.host-dependencies]
+mojo-compiler = "==1.3.0"
+moqlite = { path = ".." }
+perno = { git = "https://github.com/IbarraSamuel/perno", tag = "v1.3.2" }
+libsqlite = ">=3.40"
+
+[package.run-dependencies]
+moqlite = { path = ".." }
+perno = { git = "https://github.com/IbarraSamuel/perno", tag = "v1.3.2" }
+libsqlite = ">=3.40"
+
+[dependencies]
+mojo = "==1.3.0"
+moqlite = { path = ".." }
+perno = { git = "https://github.com/IbarraSamuel/perno", tag = "v1.3.2" }
+libsqlite = ">=3.40"
+
+[tasks]
+format = "mojo format moqlite_perno"
+precompile = "mkdir -p package && mojo precompile --Werror moqlite_perno -o package/moqlite_perno.mojoc"
