@@ -913,6 +913,7 @@ struct Database(Movable):
             or db._api[].db_readonly(db._db, main_c.unsafe_ptr()) == 1
         )
         var is_memory = _is_memory_path(path, options.uri or needs_uri)
+        _ = path^
         if not is_readonly:
             if case .some(jm) = options.journal_mode:
                 if not (is_memory and jm == .wal):
@@ -968,7 +969,7 @@ struct Database(Movable):
         return _conn_total_changes64(self._api[], self._db)
 
     def set_busy_timeout(self, ms: Int) raises SqliteError:
-        """Set the busy timeout handler in milliseconds (`<= 0` clears handlers).
+        """Set the busy timeout handler in milliseconds (values `<= 0` clear all handlers; values `> Int32.max` raise `SQLITE_RANGE`).
         """
         if ms > Int(Int32.max):
             raise SqliteError.library(
@@ -976,7 +977,8 @@ struct Database(Movable):
                 String("Busy timeout exceeds 32-bit int range."),
                 code=SQLITE_RANGE,
             )
-        var rc = self._api[].busy_timeout(self._db, c_int(ms))
+        var timeout_ms = c_int(0) if ms <= 0 else c_int(ms)
+        var rc = self._api[].busy_timeout(self._db, timeout_ms)
         if rc != SQLITE_OK:
             raise _db_error(self._api[], self._db, rc, "busy_timeout")
 
@@ -1075,7 +1077,9 @@ struct Database(Movable):
         _reject_interior_nul(
             dest_name.as_bytes(), "backup_to", "Destination database name"
         )
-        if Int(self._api) != Int(dest._api):
+        if Int(self._api[].backup_init._ptr) != Int(
+            dest._api[].backup_init._ptr
+        ):
             raise SqliteError.library(
                 "backup_to",
                 String(
@@ -1134,14 +1138,29 @@ struct Database(Movable):
                 continue
             break
 
-        var step_err: Optional[SqliteError] = None
-        if step_rc != SQLITE_DONE:
-            step_err = _db_error(dest._api[], dest._db, step_rc, "backup_step")
         var finish_rc = self._api[].backup_finish(backup)
-        if case .some(var err) = step_err^:
-            raise err^
+        if step_rc != SQLITE_DONE:
+            var dest_primary = dest._api[].errcode(dest._db) & c_int(0xFF)
+            if dest_primary == (step_rc & c_int(0xFF)):
+                raise _db_error(dest._api[], dest._db, step_rc, "backup_step")
+            raise SqliteError.library(
+                "backup_step",
+                String(t"SQLite backup step failed with code {Int(step_rc)}."),
+                code=step_rc,
+            )
         if finish_rc != SQLITE_OK:
-            raise _db_error(dest._api[], dest._db, finish_rc, "backup_finish")
+            var dest_primary = dest._api[].errcode(dest._db) & c_int(0xFF)
+            if dest_primary == (finish_rc & c_int(0xFF)):
+                raise _db_error(
+                    dest._api[], dest._db, finish_rc, "backup_finish"
+                )
+            raise SqliteError.library(
+                "backup_finish",
+                String(
+                    t"SQLite backup finish failed with code {Int(finish_rc)}."
+                ),
+                code=finish_rc,
+            )
 
     # --- Low-Level Execution & Prepared Statements ---
 

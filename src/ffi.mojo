@@ -7,7 +7,7 @@ preserving full Mojo origin tracking on every argument passed across the C ABI
 boundary.
 """
 
-from std.ffi import OwnedDLHandle, c_char, c_int
+from std.ffi import OwnedDLHandle, RTLD, c_char, c_int
 from std.memory import (
     Allocation,
     ImmPointer,
@@ -94,7 +94,7 @@ def _open_sqlite_lib(
     if case .some(ref p) = custom_path:
         _reject_interior_nul(p.as_bytes(), "open", "Library path")
         try:
-            return OwnedDLHandle(p)
+            return OwnedDLHandle(p, flags=RTLD.NOW | RTLD.LOCAL)
         except err:
             raise SqliteError.library(
                 "dlopen", String(err), code=SQLITE_CANTOPEN
@@ -109,11 +109,11 @@ def _open_sqlite_lib(
     if conda_prefix.byte_length() > 0:
         var conda_lib = String(t"{conda_prefix}/lib/{lib_name}")
         try:
-            return OwnedDLHandle(conda_lib)
+            return OwnedDLHandle(conda_lib, flags=RTLD.NOW | RTLD.LOCAL)
         except:
             pass
     try:
-        return OwnedDLHandle(lib_name)
+        return OwnedDLHandle(lib_name, flags=RTLD.NOW | RTLD.LOCAL)
     except err:
         raise SqliteError.library("dlopen", String(err), code=SQLITE_CANTOPEN)
 

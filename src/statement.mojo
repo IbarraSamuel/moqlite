@@ -19,8 +19,8 @@ from .constants import (
     Null,
     SQLITE_DONE,
     SQLITE_MISMATCH,
-    SQLITE_MISUSE,
     SQLITE_OK,
+    SQLITE_RANGE,
     SQLITE_ROW,
     SQLITE_STATIC,
     SQLITE_TOOBIG,
@@ -56,6 +56,17 @@ def _is_byte_span[T: AnyType]() -> Bool:
             comptime if conforms_to(IterT, Iterator):
                 return downcast[IterT, Iterator].Element == Byte
     return False
+
+
+@inline(.always)
+def _checked_bind_index(index: Int) raises SqliteError -> c_int:
+    if index < 1 or index > Int(Int32.max):
+        raise SqliteError.library(
+            "bind",
+            String(t"Bind parameter index {index} out of 32-bit range."),
+            code=SQLITE_RANGE,
+        )
+    return c_int(index)
 
 
 struct _ZeroCopyStringGrabber(Writer):
@@ -323,7 +334,8 @@ struct Statement[origin: ImmOrigin](Movable):
     @inline(.always)
     def bind_int64(mut self, index: Int, value: Int64) raises SqliteError:
         """Bind a 64-bit integer to 1-based parameter `index`."""
-        var rc = self._api[].bind_int64(self._stmt, c_int(index), value)
+        var c_idx = _checked_bind_index(index)
+        var rc = self._api[].bind_int64(self._stmt, c_idx, value)
         if rc != SQLITE_OK:
             raise self._error(rc, "bind_int64")
 
@@ -334,7 +346,8 @@ struct Statement[origin: ImmOrigin](Movable):
     @inline(.always)
     def bind_float64(mut self, index: Int, value: Float64) raises SqliteError:
         """Bind an IEEE-754 `Float64` to 1-based parameter `index`."""
-        var rc = self._api[].bind_double(self._stmt, c_int(index), value)
+        var c_idx = _checked_bind_index(index)
+        var rc = self._api[].bind_double(self._stmt, c_idx, value)
         if rc != SQLITE_OK:
             raise self._error(rc, "bind_double")
 
@@ -344,7 +357,8 @@ struct Statement[origin: ImmOrigin](Movable):
 
     @inline(.always)
     def bind_null(mut self, index: Int) raises SqliteError:
-        var rc = self._api[].bind_null(self._stmt, c_int(index))
+        var c_idx = _checked_bind_index(index)
+        var rc = self._api[].bind_null(self._stmt, c_idx)
         if rc != SQLITE_OK:
             raise self._error(rc, "bind_null")
 
@@ -363,13 +377,14 @@ struct Statement[origin: ImmOrigin](Movable):
     ) raises SqliteError:
         """Bind UTF-8 bytes directly (`SQLITE_TRANSIENT` — SQLite copies safely).
         """
+        var c_idx = _checked_bind_index(index)
         var n = len(bytes)
         if n == 0:
             var empty: StaticString = ""
             # SAFETY: Passing length 0 with a valid static empty string pointer.
             var rc = self._api[].bind_text(
                 self._stmt,
-                c_int(index),
+                c_idx,
                 empty.unsafe_ptr(),
                 c_int(0),
                 SQLITE_STATIC,
@@ -387,7 +402,7 @@ struct Statement[origin: ImmOrigin](Movable):
         # instructs SQLite to make its own copy before returning.
         var rc = self._api[].bind_text(
             self._stmt,
-            c_int(index),
+            c_idx,
             bytes.unsafe_ptr(),
             c_int(n),
             SQLITE_TRANSIENT,
@@ -411,6 +426,7 @@ struct Statement[origin: ImmOrigin](Movable):
             Caller must keep the backing storage of `value` alive until after
             `step()`/`run()` completes (beware Mojo ASAP destruction).
         """
+        var c_idx = _checked_bind_index(index)
         var bytes = value.as_bytes()
         var n = len(bytes)
         if n == 0:
@@ -418,7 +434,7 @@ struct Statement[origin: ImmOrigin](Movable):
             # SAFETY: Passing length 0 with a valid static empty string pointer.
             var rc = self._api[].bind_text(
                 self._stmt,
-                c_int(index),
+                c_idx,
                 empty.unsafe_ptr(),
                 c_int(0),
                 SQLITE_STATIC,
@@ -435,7 +451,7 @@ struct Statement[origin: ImmOrigin](Movable):
         # SAFETY: Caller guarantees `value`'s storage outlives `step()`/`run()`.
         var rc = self._api[].bind_text(
             self._stmt,
-            c_int(index),
+            c_idx,
             bytes.unsafe_ptr(),
             c_int(n),
             SQLITE_STATIC,
@@ -457,13 +473,14 @@ struct Statement[origin: ImmOrigin](Movable):
         mut self, index: Int, bytes: ImmSpan[Byte, _]
     ) raises SqliteError:
         """Bind a raw binary BLOB (`SQLITE_TRANSIENT`)."""
+        var c_idx = _checked_bind_index(index)
         var n = len(bytes)
         if n == 0:
             var empty: StaticString = ""
             # SAFETY: Passing length 0 with a valid static pointer.
             var rc = self._api[].bind_blob(
                 self._stmt,
-                c_int(index),
+                c_idx,
                 empty.unsafe_ptr(),
                 c_int(0),
                 SQLITE_STATIC,
@@ -481,7 +498,7 @@ struct Statement[origin: ImmOrigin](Movable):
         # instructs SQLite to make its own copy before returning.
         var rc = self._api[].bind_blob(
             self._stmt,
-            c_int(index),
+            c_idx,
             bytes.unsafe_ptr(),
             c_int(n),
             SQLITE_TRANSIENT,
@@ -499,13 +516,14 @@ struct Statement[origin: ImmOrigin](Movable):
             Caller must keep the backing storage of `bytes` alive until after
             `step()`/`run()` completes (beware Mojo ASAP destruction).
         """
+        var c_idx = _checked_bind_index(index)
         var n = len(bytes)
         if n == 0:
             var empty: StaticString = ""
             # SAFETY: Passing length 0 with a valid static pointer.
             var rc = self._api[].bind_blob(
                 self._stmt,
-                c_int(index),
+                c_idx,
                 empty.unsafe_ptr(),
                 c_int(0),
                 SQLITE_STATIC,
@@ -522,7 +540,7 @@ struct Statement[origin: ImmOrigin](Movable):
         # SAFETY: Caller guarantees `bytes`'s storage outlives `step()`/`run()`.
         var rc = self._api[].bind_blob(
             self._stmt,
-            c_int(index),
+            c_idx,
             bytes.unsafe_ptr(),
             c_int(n),
             SQLITE_STATIC,

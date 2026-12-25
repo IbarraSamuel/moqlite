@@ -335,7 +335,7 @@ def _decode_column[
                 )
             if raw_type == SQLITE_INTEGER:
                 return rebind_var[T](
-                    Float32(Float64(api.column_int64(stmt, c_int(col))))
+                    Float32(api.column_int64(stmt, c_int(col)))
                 )
             raise _type_mismatch(col, "REAL or INTEGER", raw_type)
         case == String:
