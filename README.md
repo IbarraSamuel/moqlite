@@ -50,9 +50,9 @@
 
 ## Requirements
 
-- **Mojo**: `1.3.*` (from `https://prefix.dev/max-nightly`)
+- **Mojo**: `1.3.0` (from `https://conda.modular.com/max/`)
 - **SQLite**: `libsqlite >= 3.40` (bundled automatically when using Pixi)
-- **Platforms**: `osx-arm64` (macOS Apple Silicon) and `linux-64`
+- **Platforms**: `osx-arm64` (macOS Apple Silicon), `linux-64`, and `linux-aarch64`
 
 ---
 
@@ -64,28 +64,12 @@
 
 ```toml
 [workspace]
-channels = ["https://prefix.dev/max-nightly", "https://prefix.dev/conda-forge"]
-platforms = ["osx-arm64", "linux-64"]
+channels = ["https://conda.modular.com/max/", "conda-forge"]
+platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 preview = ["pixi-build"]
-channel-priority = "disabled"
 
 [dependencies]
-mojo = "1.3.*"
-libsqlite = ">=3.40"
-moqlite = { git = "https://github.com/IbarraSamuel/moqlite.git" }
-```
-
-Or in `pyproject.toml`:
-
-```toml
-[tool.pixi.workspace]
-channels = ["https://prefix.dev/max-nightly", "https://prefix.dev/conda-forge"]
-platforms = ["osx-arm64", "linux-64"]
-preview = ["pixi-build"]
-channel-priority = "disabled"
-
-[tool.pixi.dependencies]
-mojo = "1.3.*"
+mojo = "==1.3.0"
 libsqlite = ">=3.40"
 moqlite = { git = "https://github.com/IbarraSamuel/moqlite.git" }
 ```
@@ -131,6 +115,7 @@ When `Database.open()` is called without an explicit `library_path`, `moqlite` r
 
 To load a custom SQLite build (for example, a build with custom compile-time extensions or FTS5/JSON1 flags), pass `library_path` via `OpenOptions`:
 
+<!-- doc-test: fragment -->
 ```mojo
 var opts = OpenOptions(library_path=String("/custom/path/libsqlite3.so"))
 var db = Database.open("app.db", opts)
@@ -250,7 +235,7 @@ def main() raises:
     )
     print("Inserted rows:", changed, "rowid:", db.last_insert_rowid())
 
-    # Bind SQL NULL with Null(), None, or Optional[T](None)
+    # Bind SQL NULL with Null(), NoneType(), or Optional[T](None)
     _ = db.execute(
         "INSERT INTO assets (name, size, active, digest, tag)"
         " VALUES (?, ?, ?, ?, ?)",
@@ -597,10 +582,10 @@ def main() raises:
 | `Bool` | `INTEGER` (`0` / `1`) | Yes | Yes |
 | `Float64`, `Float32` | `REAL` | Yes | Yes |
 | `String` | `TEXT` | Yes | Yes |
-| `StaticString`, `StringSpan`, `StringLiteral` | `TEXT` | Yes (zero-alloc; `SQLITE_STATIC` for static/literal) | Zero-copy via `get_str` / `column_str` |
+| `StaticString`, `StringSpan`, `StringLiteral` | `TEXT` | Yes (zero-alloc; `SQLITE_STATIC` for `StringLiteral` only, `SQLITE_TRANSIENT` for `StringSpan`/`StaticString`) | Zero-copy via `get_str` / `column_str` |
 | `List[Byte]`, `ImmSpan[Byte, _]` | `BLOB` | Yes | `List[Byte]` (zero-copy via `get_blob_bytes` / `column_blob_bytes`) |
 | `Optional[T]` (any supported `T`) | `T` or `NULL` | Yes | Yes |
-| `Null`, `None` (`NoneType`) | `NULL` | Yes | — |
+| `Null`, `NoneType` (bare literal `None` fails; use `Null()` or `NoneType()`) | `NULL` | Yes | — |
 | `SqlValue` | Any of the 5 storage classes | Yes | Yes (`row.get_value`, `query_all[SqlValue]`) |
 | Custom `ToSql` / `FromSql` types | Defined by `to_sql()` / `from_sql()` | Yes (`ToSql`) | Yes (`FromSql`) |
 | `Tuple[T0, T1, ...]` | Multi-column positional row | — | Yes (`query_*[Tuple[...]]`, `row.as_tuple`) |

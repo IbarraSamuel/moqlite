@@ -1,6 +1,7 @@
 """Core `moqlite` tests: `Database`, `OpenOptions`, `Statement`, types, reuse, blobs, and named bindings."""
 
-from std.os import remove
+from std.ffi import c_int, external_call
+from std.os import getenv, remove
 from std.testing import (
     TestSuite,
     assert_equal,
@@ -14,15 +15,38 @@ from moqlite import (
     JournalMode,
     Null,
     OpenOptions,
+    SQLITE_AUTH,
     SQLITE_CANTOPEN,
     SQLITE_CONSTRAINT,
     SQLITE_CONSTRAINT_FOREIGNKEY,
     SQLITE_CONSTRAINT_NOTNULL,
     SQLITE_CONSTRAINT_UNIQUE,
+    SQLITE_CORRUPT,
+    SQLITE_FORMAT,
+    SQLITE_INTERRUPT,
+    SQLITE_IOERR,
+    SQLITE_MISMATCH,
+    SQLITE_NOTADB,
+    SQLITE_RANGE,
     SQLITE_READONLY,
+    SQLITE_SCHEMA,
     SqliteError,
     Synchronous,
 )
+
+
+def _temp_db_path(tag: StaticString) -> String:
+    var tmp_dir = getenv("TMPDIR", "/tmp")
+    var pid = Int(external_call["getpid", c_int]())
+    return String(t"{tmp_dir}/moqlite_{pid}_{tag}.db")
+
+
+def _cleanup_db_files(path: String):
+    for suffix in ["", "-wal", "-shm"]:
+        try:
+            remove(String(t"{path}{suffix}"))
+        except:
+            pass
 
 
 def test_open_options_and_version() raises:
@@ -252,14 +276,7 @@ def test_empty_string_empty_blob_and_span_binding() raises:
     assert_false(st.step())
 
 
-def test_uri_readonly_thread_mode_and_explicit_close() raises:
-    var db_path = String("/tmp/moqlite_phase1_uri_test.db")
-    try:
-        remove(db_path)
-    except e:
-        if e.kind() != .not_found:
-            raise e
-
+def _run_uri_readonly_test(db_path: String, missing_path: String) raises:
     # Create file DB, write a row, and close explicitly.
     var db = Database.open(db_path, OpenOptions(thread_mode=.no_mutex))
     db.exec("CREATE TABLE t (x INTEGER);")
@@ -288,7 +305,7 @@ def test_uri_readonly_thread_mode_and_explicit_close() raises:
     var caught_open = False
     try:
         var _bad = Database.open(
-            "/tmp/moqlite_does_not_exist_99999.db",
+            missing_path,
             OpenOptions(create=False),
         )
     except err:
@@ -297,13 +314,17 @@ def test_uri_readonly_thread_mode_and_explicit_close() raises:
         assert_true(err.message.byte_length() > 0)
     assert_true(caught_open)
 
-    # Cleanup temp files
-    for suffix in ["", "-wal", "-shm"]:
-        try:
-            remove(String(t"{db_path}{suffix}"))
-        except e:
-            if e.kind() != .not_found:
-                raise e
+
+def test_uri_readonly_thread_mode_and_explicit_close() raises:
+    var db_path = _temp_db_path("phase1_uri_test")
+    var missing_path = _temp_db_path("does_not_exist")
+    _cleanup_db_files(db_path)
+    _cleanup_db_files(missing_path)
+    try:
+        _run_uri_readonly_test(db_path, missing_path)
+    finally:
+        _cleanup_db_files(db_path)
+        _cleanup_db_files(missing_path)
 
 
 def test_run_drains_returning_rows() raises:
@@ -383,15 +404,7 @@ def test_statement_inspection_and_row_helpers() raises:
     assert_false(q.is_busy())
 
 
-def test_wal_checkpoint_and_online_backup() raises:
-    var db_path = String("/tmp/moqlite_phase2_ckpt.db")
-    for suffix in ["", "-wal", "-shm"]:
-        try:
-            remove(String(t"{db_path}{suffix}"))
-        except e:
-            if e.kind() != .not_found:
-                raise e
-
+def _run_wal_checkpoint_test(db_path: String) raises:
     # File-backed WAL DB + checkpoint
     var disk_db = Database.open(db_path)
     disk_db.exec("CREATE TABLE logs (id INTEGER PRIMARY KEY, msg TEXT);")
@@ -419,12 +432,213 @@ def test_wal_checkpoint_and_online_backup() raises:
     )
 
     disk_db^.close()
-    for suffix in ["", "-wal", "-shm"]:
-        try:
-            remove(String(t"{db_path}{suffix}"))
-        except e:
-            if e.kind() != .not_found:
-                raise e
+
+
+def test_wal_checkpoint_and_online_backup() raises:
+    var db_path = _temp_db_path("phase2_ckpt")
+    _cleanup_db_files(db_path)
+    try:
+        _run_wal_checkpoint_test(db_path)
+    finally:
+        _cleanup_db_files(db_path)
+
+
+def test_database_new_apis() raises:
+    var db = Database.open_in_memory()
+    assert_equal(db.sqlite_version(), "3.55.0")
+    assert_true(db.raw_handle() != 0)
+    assert_true(db.interrupt_handle().is_valid())
+
+    # set_busy_timeout clamps <= 0 to 0 and rejects > Int32.max with SQLITE_RANGE.
+    db.set_busy_timeout(250)
+    db.set_busy_timeout(0)
+    db.set_busy_timeout(-10)
+    db.set_busy_timeout(Int(Int32.min) - 1)
+    db.set_busy_timeout(123)
+    var caught_range = False
+    try:
+        db.set_busy_timeout(Int(Int32.max) + 1)
+    except err:
+        caught_range = True
+        assert_true(err.is_range())
+        assert_equal(err.code, Int32(SQLITE_RANGE))
+    assert_true(caught_range)
+    assert_equal(db.query_scalar[Int64]("PRAGMA busy_timeout;"), Int64(123))
+
+    # changes64 / total_changes64 across Database, Transaction, and Savepoint.
+    db.exec("CREATE TABLE nums (id INTEGER PRIMARY KEY, v INTEGER);")
+    _ = db.execute("INSERT INTO nums (v) VALUES (?)", Int64(1))
+    assert_equal(db.changes64(), Int64(1))
+    assert_equal(db.total_changes64(), Int64(1))
+
+    var tx = db.transaction()
+    _ = tx.execute("INSERT INTO nums (v) VALUES (?)", Int64(2))
+    assert_equal(tx.changes64(), Int64(1))
+    assert_equal(tx.total_changes64(), Int64(2))
+    var sp = tx.savepoint("sp_chg")
+    _ = sp.execute("INSERT INTO nums (v) VALUES (?)", Int64(3))
+    _ = sp.execute("INSERT INTO nums (v) VALUES (?)", Int64(4))
+    assert_equal(sp.changes64(), Int64(1))
+    assert_equal(sp.total_changes64(), Int64(4))
+    sp^.release()
+    tx^.commit()
+
+    assert_equal(db.total_changes64(), Int64(4))
+
+    # Maintenance APIs: vacuum, optimize, integrity_check.
+    db.vacuum()
+    db.optimize()
+    var checks = db.integrity_check()
+    assert_equal(len(checks), 1)
+    assert_equal(checks[0], "ok")
+
+    # Statement.sql() must NOT pass sqlite3_sql() pointer to sqlite3_free().
+    var st = db.prepare("SELECT id, v FROM nums WHERE v > ? ORDER BY id")
+    for _ in range(200):
+        assert_equal(st.sql(), "SELECT id, v FROM nums WHERE v > ? ORDER BY id")
+
+    # Statement.column_optional_float64 / bool / blob (value and NULL rows).
+    db.exec("CREATE TABLE opts (f REAL, b INTEGER, bl BLOB);")
+    var payload: List[Byte] = [Byte(0x01), Byte(0x02), Byte(0x7F)]
+    _ = db.execute(
+        "INSERT INTO opts (f, b, bl) VALUES (?, ?, ?)", 3.5, True, payload
+    )
+    _ = db.execute(
+        "INSERT INTO opts (f, b, bl) VALUES (?, ?, ?)", Null(), Null(), Null()
+    )
+
+    var oq = db.prepare("SELECT f, b, bl FROM opts ORDER BY rowid")
+    assert_true(oq.step())
+    assert_equal(oq.column_optional_float64(0).or_else(0.0), 3.5)
+    assert_true(oq.column_optional_bool(1).or_else(False))
+    var opt_blob = oq.column_optional_blob(2)
+    assert_true(Bool(opt_blob))
+    if case .some(ref b) = opt_blob:
+        assert_equal(len(b), 3)
+        assert_equal(b[0], Byte(0x01))
+        assert_equal(b[2], Byte(0x7F))
+
+    assert_true(oq.step())
+    assert_false(Bool(oq.column_optional_float64(0)))
+    assert_false(Bool(oq.column_optional_bool(1)))
+    assert_false(Bool(oq.column_optional_blob(2)))
+    assert_false(oq.step())
+
+
+def _run_stepped_backup_and_wal_skip_test(db_path: String) raises:
+    # Default file DB uses WAL journal mode.
+    var file_db = Database.open(db_path)
+    assert_equal(file_db.query_scalar[String]("PRAGMA journal_mode;"), "wal")
+    file_db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT);")
+    var tx = file_db.transaction()
+    var body = String("x" * 200)
+    for i in range(40):
+        _ = tx.execute(
+            "INSERT INTO items (id, body) VALUES (?, ?)", Int64(i + 1), body
+        )
+    tx^.commit()
+
+    # Stepped backup (pages_per_step=1), full (-1), and clamped negative (<0 -> -1).
+    var dst1 = Database.open_in_memory()
+    file_db.backup_to(dst1, pages_per_step=1)
+    assert_equal(
+        dst1.query_scalar[Int64]("SELECT COUNT(*) FROM items"), Int64(40)
+    )
+
+    var dst2 = Database.open_in_memory()
+    file_db.backup_to(dst2, pages_per_step=-1)
+    assert_equal(
+        dst2.query_scalar[Int64]("SELECT COUNT(*) FROM items"), Int64(40)
+    )
+
+    var dst3 = Database.open_in_memory()
+    file_db.backup_to(dst3, pages_per_step=Int(Int32.min) - 1)
+    assert_equal(
+        dst3.query_scalar[Int64]("SELECT COUNT(*) FROM items"), Int64(40)
+    )
+
+    file_db^.close()
+
+
+def test_stepped_backup_and_memory_wal_skip() raises:
+    # All in-memory URL spellings skip file-only WAL pragma (remain "memory").
+    var mem_urls = List[String]()
+    mem_urls.append(String(":memory:"))
+    mem_urls.append(String("sqlite::memory:"))
+    mem_urls.append(String("file::memory:?cache=shared"))
+    mem_urls.append(String("file:m4mem?mode=memory&cache=shared"))
+    for url in mem_urls:
+        var mdb = Database.open(url)
+        assert_equal(mdb.query_scalar[String]("PRAGMA journal_mode;"), "memory")
+        mdb^.close()
+
+    # Explicit non-WAL journal mode + synchronous=off are honored on :memory:.
+    var explicit_db = Database.open(
+        ":memory:",
+        OpenOptions(journal_mode=JournalMode.off, synchronous=Synchronous.off),
+    )
+    assert_equal(
+        explicit_db.query_scalar[String]("PRAGMA journal_mode;"), "off"
+    )
+    assert_equal(
+        explicit_db.query_scalar[Int64]("PRAGMA synchronous;"), Int64(0)
+    )
+    explicit_db^.close()
+
+    var db_path = _temp_db_path("stepped_backup")
+    _cleanup_db_files(db_path)
+    try:
+        _run_stepped_backup_and_wal_skip_test(db_path)
+    finally:
+        _cleanup_db_files(db_path)
+
+
+def test_sqlite_error_new_constants_and_predicates() raises:
+    assert_equal(SQLITE_IOERR, 10)
+    assert_equal(SQLITE_SCHEMA, 17)
+    assert_equal(SQLITE_AUTH, 23)
+    assert_equal(SQLITE_FORMAT, 24)
+    assert_equal(SQLITE_RANGE, 25)
+    assert_equal(SQLITE_NOTADB, 26)
+
+    # SqliteError is Copyable, Movable (explicit .copy(), not ImplicitlyCopyable).
+    var e1 = SqliteError.library(
+        "op", String("interrupted"), code=SQLITE_INTERRUPT
+    )
+    var e2 = e1.copy()
+    assert_equal(e1, e2)
+    assert_true(e1.is_interrupt())
+    assert_false(e1.is_corrupt())
+    assert_false(e1.is_mismatch())
+    assert_false(e1.is_range())
+
+    # Extended code masking: 267 = SQLITE_CORRUPT_VTAB (267 & 0xFF == 11 == SQLITE_CORRUPT).
+    var e_corrupt = SqliteError.library("op", String("corrupt vtab"), code=267)
+    assert_equal(e_corrupt.code, Int32(SQLITE_CORRUPT))
+    assert_equal(e_corrupt.extended_code, Int32(267))
+    assert_true(e_corrupt.is_corrupt())
+
+    var e_notadb = SqliteError.library(
+        "op", String("not a db"), code=SQLITE_NOTADB
+    )
+    assert_equal(e_notadb.code, Int32(SQLITE_NOTADB))
+    assert_false(e_notadb.is_corrupt())
+
+    var e_mismatch = SqliteError.library(
+        "op", String("bad type"), code=SQLITE_MISMATCH
+    )
+    assert_true(e_mismatch.is_mismatch())
+
+    var e_range = SqliteError.library(
+        "op", String("bad range"), code=SQLITE_RANGE
+    )
+    assert_true(e_range.is_range())
+
+    # Verify close() vs implicit __deinit__ leave no error.
+    var db_close = Database.open_in_memory()
+    db_close^.close()
+    var db_drop = Database.open_in_memory()
+    assert_equal(db_drop.query_scalar[Int64]("SELECT 1"), Int64(1))
 
 
 def main() raises:

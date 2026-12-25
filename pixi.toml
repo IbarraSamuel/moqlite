@@ -42,49 +42,513 @@ perno = { git = "https://github.com/IbarraSamuel/perno", tag = "v1.3.2" }
 default = { solve-group = "default" }
 perno = { features = ["perno"], solve-group = "perno" }
 
+[feature.perno.tasks]
+build-perno-package = { cmd = "sh -c 'mkdir -p package && mojo precompile --Werror -I package moqlite_perno/moqlite_perno -o package/moqlite_perno.mojoc'", depends-on = ["precompile"] }
+test-perno = { cmd = "mojo run --Werror -I package tests/test_perno_async.mojo", depends-on = ["build-perno-package"] }
+test-perno-docs = { cmd = "mojo run --Werror -I package tests/test_docs.mojo --perno", depends-on = ["build-perno-package"] }
+
+test-mojoc-perno = { cmd = """sh -eu -c '
+REPO_DIR="$(pwd)"
+TMP_DIR="$(mktemp -d /tmp/moqlite_perno_mojoc_consumer.XXXXXX)"
+trap "rm -rf \\"$TMP_DIR\\"" EXIT
+mkdir -p "$TMP_DIR/package"
+cp "$REPO_DIR/package/moqlite_perno.mojoc" "$TMP_DIR/package/moqlite_perno.mojoc"
+cp "$REPO_DIR/package/moqlite.mojoc" "$TMP_DIR/package/moqlite.mojoc"
+cp "$REPO_DIR/.pixi/envs/perno/lib/mojo/perno.mojoc" "$TMP_DIR/package/perno.mojoc"
+cp "$REPO_DIR/tests/test_mojoc_perno_consumer.mojo" "$TMP_DIR/consumer.mojo"
+cd "$TMP_DIR"
+mojo run --Werror -I "$TMP_DIR/package" "$TMP_DIR/consumer.mojo"
+mojo build --Werror -O3 -I "$TMP_DIR/package" "$TMP_DIR/consumer.mojo" -o "$TMP_DIR/consumer_bin"
+"$TMP_DIR/consumer_bin"
+'""", depends-on = ["build-perno-package"] }
+
+test-perno-pixi-build = """sh -eu -c '
+REPO_DIR="$(pwd)"
+PIXI_BIN="${PIXI_EXE:-$(command -v pixi)}"
+TMP_DIR="$(mktemp -d /tmp/moqlite_perno_pixi_build_consumer.XXXXXX)"
+trap "rm -rf \\"$TMP_DIR\\"" EXIT
+
+cat <<EOF > "$TMP_DIR/pixi.toml"
+[workspace]
+name = "moqlite-perno-pixi-build-consumer"
+version = "0.1.0"
+channels = ["https://conda.modular.com/max/", "conda-forge"]
+platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
+preview = ["pixi-build"]
+
+[dependencies]
+mojo = "==1.3.0"
+moqlite-perno = { path = "$REPO_DIR/moqlite_perno" }
+EOF
+
+cp "$REPO_DIR/tests/test_mojoc_perno_consumer.mojo" "$TMP_DIR/main.mojo"
+
+PATH="${PATH#$REPO_DIR/.pixi/envs/perno/bin:}"
+PATH="${PATH#$REPO_DIR/.pixi/envs/default/bin:}"
+export PATH
+unset PIXI_PROJECT_MANIFEST PIXI_PROJECT_NAME PIXI_PROJECT_ROOT PIXI_PROJECT_VERSION \
+      PIXI_WORKSPACE_MANIFEST PIXI_WORKSPACE_NAME PIXI_WORKSPACE_ROOT PIXI_WORKSPACE_VERSION \
+      PIXI_ENVIRONMENT_NAME PIXI_ENVIRONMENT_PLATFORMS PIXI_IN_SHELL PIXI_PROMPT \
+      CONDA_DEFAULT_ENV CONDA_PREFIX CONDA_SHLVL MODULAR_HOME
+
+cd "$TMP_DIR"
+"$PIXI_BIN" install
+test -f "$TMP_DIR/.pixi/envs/default/lib/mojo/moqlite_perno.mojoc"
+test -f "$TMP_DIR/.pixi/envs/default/lib/mojo/moqlite.mojoc"
+test -f "$TMP_DIR/.pixi/envs/default/lib/mojo/perno.mojoc"
+python3 - "$TMP_DIR/.pixi/envs/default/conda-meta" << "PY"
+import glob, json, sys
+meta_dir = sys.argv[1]
+matches = glob.glob(meta_dir + "/moqlite-perno-*.json")
+assert len(matches) == 1, f"Expected 1 moqlite-perno conda-meta json, got {matches}"
+meta = json.load(open(matches[0], encoding="utf-8"))
+print("Installed moqlite-perno metadata:", meta["name"], meta["version"], "depends=", meta.get("depends", []))
+assert meta["name"] == "moqlite-perno"
+assert meta["version"] == "1.3.0"
+files = meta.get("files", [])
+assert "lib/mojo/moqlite_perno.mojoc" in files, f"Missing moqlite_perno.mojoc in files: {files}"
+depends = meta.get("depends", [])
+assert any(d == "mojo-compiler ==1.3.0" or (d.startswith("mojo-compiler ==1.3.0 ") and ".dev" not in d) for d in depends), f"Expected exact mojo-compiler ==1.3.0 pin in depends: {depends}"
+dep_names = {d.split()[0].lower() for d in depends}
+for req in ("moqlite", "perno", "libsqlite"):
+    assert req in dep_names, f"Missing required dep {req!r} in depends: {depends}"
+forbidden = ("python", "hatchling", "pytest", "uv", "pip", "twine")
+for dep in depends:
+    assert dep.split()[0].lower() not in forbidden, f"Forbidden runtime dep: {dep!r}"
+print("OK: moqlite-perno .conda metadata verified.")
+PY
+"$PIXI_BIN" run mojo run --Werror main.mojo
+"$PIXI_BIN" run mojo build --Werror -O3 main.mojo -o "$TMP_DIR/consumer_bin"
+"$TMP_DIR/consumer_bin"
+'"""
+
+test-perno-asan = { cmd = """sh -eu -c '
+TMP_DIR="$(mktemp -d /tmp/moqlite_perno_asan.XXXXXX)"
+trap "rm -rf \\"$TMP_DIR\\"" EXIT
+ASAN_FLAGS=""
+if [ "$(uname -s)" = "Darwin" ]; then
+  cat << "EOF" > "$TMP_DIR/kgen_shim.c"
+#include <stdlib.h>
+#include <sys/types.h>
+void *KGEN_CompilerRT_AlignedAlloc(ssize_t alignment, ssize_t size) {
+    size_t align = alignment < (ssize_t)sizeof(void *) ? sizeof(void *) : (size_t)alignment;
+    if ((align & (align - 1)) != 0) {
+        size_t p2 = sizeof(void *);
+        while (p2 < align) p2 <<= 1;
+        align = p2;
+    }
+    void *p = NULL;
+    size_t sz = size <= 0 ? 1 : (size_t)size;
+    if (posix_memalign(&p, align, sz) != 0) return NULL;
+    return p;
+}
+void KGEN_CompilerRT_AlignedFree(void *ptr) {
+    free(ptr);
+}
+EOF
+  clang -c -O1 -fsanitize=address "$TMP_DIR/kgen_shim.c" -o "$TMP_DIR/kgen_shim.o"
+  ASAN_FLAGS="-Xlinker $TMP_DIR/kgen_shim.o"
+  ASAN_RT="$(clang -print-file-name=libclang_rt.asan_osx_dynamic.dylib)"
+  ASAN_SYM="$(nm -gU "$ASAN_RT" | awk "/___asan_version_mismatch_check/{print \\$3; exit}")"
+  if [ -n "$ASAN_SYM" ]; then
+    ASAN_FLAGS="$ASAN_FLAGS -Xlinker -alias -Xlinker $ASAN_SYM -Xlinker ___asan_version_mismatch_check_v8"
+  fi
+fi
+echo "=== ASan+LSan (perno): tests/test_perno_async.mojo ==="
+mojo build --sanitize address -O1 -I package $ASAN_FLAGS tests/test_perno_async.mojo -o "$TMP_DIR/asan_bin"
+if [ "$(uname -s)" = "Linux" ]; then
+  ASAN_SO="$(ldd "$TMP_DIR/asan_bin" | grep -oE "/[^[:space:]]*asan[^[:space:]]*" | head -n 1 || true)"
+  if [ -n "$ASAN_SO" ] && [ -f "$ASAN_SO" ]; then
+    LD_PRELOAD="$ASAN_SO" ASAN_OPTIONS="detect_leaks=1:detect_stack_use_after_return=1" "$TMP_DIR/asan_bin"
+  else
+    ASAN_OPTIONS="detect_leaks=1:detect_stack_use_after_return=1" "$TMP_DIR/asan_bin"
+  fi
+else
+  ASAN_OPTIONS="detect_leaks=0:detect_stack_use_after_return=1" "$TMP_DIR/asan_bin"
+fi
+'""", depends-on = ["build-perno-package"] }
+
+test-perno-tsan = { cmd = """sh -eu -c '
+TMP_DIR="$(mktemp -d /tmp/moqlite_perno_tsan.XXXXXX)"
+trap "rm -rf \\"$TMP_DIR\\"" EXIT
+TSAN_FLAGS=""
+if [ "$(uname -s)" = "Darwin" ]; then
+  cat << "EOF" > "$TMP_DIR/kgen_shim.c"
+#include <stdlib.h>
+#include <sys/types.h>
+void *KGEN_CompilerRT_AlignedAlloc(ssize_t alignment, ssize_t size) {
+    size_t align = alignment < (ssize_t)sizeof(void *) ? sizeof(void *) : (size_t)alignment;
+    if ((align & (align - 1)) != 0) {
+        size_t p2 = sizeof(void *);
+        while (p2 < align) p2 <<= 1;
+        align = p2;
+    }
+    void *p = NULL;
+    size_t sz = size <= 0 ? 1 : (size_t)size;
+    if (posix_memalign(&p, align, sz) != 0) return NULL;
+    return p;
+}
+void KGEN_CompilerRT_AlignedFree(void *ptr) {
+    free(ptr);
+}
+EOF
+  clang -c -O1 -fsanitize=thread "$TMP_DIR/kgen_shim.c" -o "$TMP_DIR/kgen_shim.o"
+  TSAN_FLAGS="-Xlinker $TMP_DIR/kgen_shim.o"
+fi
+echo "=== TSan (perno): tests/test_perno_async.mojo ==="
+mojo build --sanitize thread -O1 -D PERNO_SANITIZE_THREAD=1 -I package $TSAN_FLAGS tests/test_perno_async.mojo -o "$TMP_DIR/tsan_bin"
+if [ "$(uname -s)" = "Linux" ]; then
+  TSAN_SO="$(ldd "$TMP_DIR/tsan_bin" | grep -oE "/[^[:space:]]*tsan[^[:space:]]*" | head -n 1 || true)"
+  TSAN_PREFIX=""
+  if command -v setarch >/dev/null 2>&1 && setarch "$(uname -m)" -R true 2>/dev/null; then
+    TSAN_PREFIX="setarch $(uname -m) -R"
+  fi
+  if [ -n "$TSAN_SO" ] && [ -f "$TSAN_SO" ]; then
+    LD_PRELOAD="$TSAN_SO" TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1" $TSAN_PREFIX "$TMP_DIR/tsan_bin"
+  else
+    TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1" $TSAN_PREFIX "$TMP_DIR/tsan_bin"
+  fi
+else
+  TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1" "$TMP_DIR/tsan_bin"
+fi
+'""", depends-on = ["build-perno-package"] }
+
+test-perno-all = { depends-on = [
+    "test-perno",
+    "test-perno-docs",
+    "test-mojoc-perno",
+    "test-perno-pixi-build",
+    "test-perno-asan",
+    "test-perno-tsan",
+] }
+
 [tasks]
 precompile = "mkdir -p package && mojo precompile --Werror src/ -o package/moqlite.mojoc"
-format = "mojo format src/ tests/"
+format = "mojo format src/ tests/ moqlite_perno/moqlite_perno/"
+build-alloc-spy = "sh -c 'set -e; if [ \"$(uname -s)\" = \"Darwin\" ]; then clang -O2 -Wall -Wextra -Werror -shared -undefined dynamic_lookup tests/support/alloc_spy.c -o /tmp/libmoqlite_alloc_spy.dylib; else clang -O2 -Wall -Wextra -Werror -shared -fPIC tests/support/alloc_spy.c -o /tmp/libmoqlite_alloc_spy.so -ldl; fi'"
 
 test-core = { cmd = "mojo run --Werror -I package tests/test_core.mojo", depends-on = ["precompile"] }
+test-types = { cmd = "mojo run --Werror -I package tests/test_types_and_codec.mojo", depends-on = ["precompile"] }
 test-ergonomics = { cmd = "mojo run --Werror -I package tests/test_ergonomics.mojo", depends-on = ["precompile"] }
-bench = { cmd = "mojo run --Werror -I package tests/bench_sqlite.mojo", depends-on = ["precompile"] }
+test-reflection = { cmd = "mojo run --Werror -I package tests/test_reflection_and_ergonomics.mojo", depends-on = ["precompile"] }
+test-transactions = { cmd = "mojo run --Werror -I package tests/test_transactions_and_concurrency.mojo", depends-on = ["precompile"] }
+test-hardening = { cmd = "mojo run --Werror -I package tests/test_hardening.mojo", depends-on = ["precompile"] }
+
+test-alloc-spy = { cmd = """sh -eu -c '
+TMP_DIR="$(mktemp -d /tmp/moqlite_alloc_spy.XXXXXX)"
+trap "rm -rf \\"$TMP_DIR\\"" EXIT
+mojo build --Werror -O2 -I package -I tests tests/test_alloc_spy.mojo -o "$TMP_DIR/test_alloc_spy"
+if [ "$(uname -s)" = "Darwin" ]; then
+  MOQLITE_REQUIRE_ALLOC_SPY=1 DYLD_INSERT_LIBRARIES=/tmp/libmoqlite_alloc_spy.dylib "$TMP_DIR/test_alloc_spy"
+else
+  MOQLITE_REQUIRE_ALLOC_SPY=1 LD_PRELOAD=/tmp/libmoqlite_alloc_spy.so "$TMP_DIR/test_alloc_spy"
+fi
+'""", depends-on = ["precompile", "build-alloc-spy"] }
+
+test-mojoc = { cmd = """sh -eu -c '
+REPO_DIR="$(pwd)"
+TMP_DIR="$(mktemp -d /tmp/moqlite_mojoc_consumer.XXXXXX)"
+trap "rm -rf \\"$TMP_DIR\\"" EXIT
+mkdir -p "$TMP_DIR/package"
+cp "$REPO_DIR/package/moqlite.mojoc" "$TMP_DIR/package/moqlite.mojoc"
+cp "$REPO_DIR/tests/test_mojoc_consumer.mojo" "$TMP_DIR/consumer.mojo"
+cd "$TMP_DIR"
+mojo run --Werror -I "$TMP_DIR/package" "$TMP_DIR/consumer.mojo"
+mojo build --Werror -O3 -I "$TMP_DIR/package" "$TMP_DIR/consumer.mojo" -o "$TMP_DIR/consumer_bin"
+"$TMP_DIR/consumer_bin"
+'""", depends-on = ["precompile"] }
 
 test-compat-audit = """sh -eu -c '
 python3 - << "PY"
 import pathlib, re, sys
-pat = re.compile(
-    r"(std\\.builtin\\b|std\\.sys\\._|\\b_unsafe_get_enum_payload\\b|\\bpop\\.global_alloc\\b)"
+
+private_pat = re.compile(
+    r"(\\bstd\\.builtin\\b|\\bstd\\.sys\\._|\\b_unsafe_get_enum_payload\\b|\\bpop\\.global_alloc\\b|\\b__mlir_op\\b|\\b_get_kgen_string\\b)"
 )
+perno_pat = re.compile(
+    r"(?:^|[;:])\\s*(?:from\\s+perno\\b|import\\s+(?:[\\w.]+(?:\\s+as\\s+\\w+)?\\s*,\\s*)*perno\\b)"
+)
+
+def code_segments(text: str):
+    i = 0
+    n = len(text)
+    lineno = 1
+    in_triple = None
+    in_quote = None
+    seg_start = 0
+    seg_lineno = 1
+    out = []
+
+    def flush(end_idx: int):
+        if end_idx > seg_start:
+            out.append((seg_lineno, text[seg_start:end_idx]))
+
+    while i < n:
+        ch = text[i]
+        if in_triple is not None:
+            if ch == "\\\\" and i + 1 < n:
+                if text[i + 1] == "\\n":
+                    lineno += 1
+                i += 2
+                continue
+            if text.startswith(in_triple, i):
+                i += 3
+                in_triple = None
+                seg_start = i
+                seg_lineno = lineno
+                continue
+            if ch == "\\n":
+                lineno += 1
+            i += 1
+            continue
+        if in_quote is not None:
+            if ch == "\\\\" and i + 1 < n:
+                if text[i + 1] == "\\n":
+                    lineno += 1
+                i += 2
+                continue
+            if ch == in_quote or ch == "\\n":
+                if ch == "\\n":
+                    lineno += 1
+                in_quote = None
+                i += 1
+                seg_start = i
+                seg_lineno = lineno
+                continue
+            i += 1
+            continue
+        if ch == "#":
+            flush(i)
+            nl = text.find("\\n", i)
+            if nl == -1:
+                i = n
+                seg_start = n
+                break
+            i = nl + 1
+            lineno += 1
+            seg_start = i
+            seg_lineno = lineno
+            continue
+        if text.startswith("\\"\\"\\"", i) or text.startswith("\\x27\\x27\\x27", i):
+            flush(i)
+            in_triple = text[i : i + 3]
+            i += 3
+            continue
+        if ch == "\\"" or ch == "\\x27":
+            flush(i)
+            in_quote = ch
+            i += 1
+            continue
+        if ch == "\\n":
+            flush(i)
+            i += 1
+            lineno += 1
+            seg_start = i
+            seg_lineno = lineno
+            continue
+        i += 1
+    if in_triple is None and in_quote is None:
+        flush(n)
+    return out
+
 hits = []
 for p in sorted(pathlib.Path("src").rglob("*.mojo")):
-    if "_compat" in p.parts:
-        continue
-    in_doc = False
-    q3 = chr(34) * 3
-    for lineno, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
-        s = line.strip()
-        if s.startswith(q3):
-            if s.count(q3) == 1:
-                in_doc = not in_doc
-            continue
-        if in_doc:
-            if q3 in s:
-                in_doc = False
-            continue
-        if s.startswith("#"):
-            continue
-        if pat.search(line):
-            hits.append(f"{p}:{lineno}: {line}")
+    in_compat = p.parts[:2] == ("src", "_compat")
+    for lineno, seg in code_segments(p.read_text(encoding="utf-8")):
+        if perno_pat.search(seg):
+            hits.append(f"{p}:{lineno}: [perno-dep] {seg.strip()}")
+        if not in_compat and private_pat.search(seg):
+            hits.append(f"{p}:{lineno}: [private-hook] {seg.strip()}")
+
 if hits:
-    print("ERROR: Private Mojo compiler/stdlib hook leaked outside src/_compat/:", file=sys.stderr)
+    print("ERROR: Compat/isolation audit failed:", file=sys.stderr)
     print("\\n".join(hits), file=sys.stderr)
     sys.exit(1)
-print("OK: All private Mojo hooks are isolated inside src/_compat/.")
+print("OK: All private Mojo hooks are isolated inside src/_compat/ and zero perno imports exist in src/.")
 PY
 '"""
 
+test-compile-fail = { cmd = "mojo run --Werror -I package tests/compile_fail/runner.mojo", depends-on = ["precompile"] }
+test-docs = { cmd = "mojo run --Werror -I package tests/test_docs.mojo", depends-on = ["precompile"] }
+
+test-asan = { cmd = """sh -eu -c '
+TMP_DIR="$(mktemp -d /tmp/moqlite_asan.XXXXXX)"
+trap "rm -rf \\"$TMP_DIR\\"" EXIT
+ASAN_FLAGS=""
+if [ "$(uname -s)" = "Darwin" ]; then
+  cat << "EOF" > "$TMP_DIR/kgen_shim.c"
+#include <stdlib.h>
+#include <sys/types.h>
+void *KGEN_CompilerRT_AlignedAlloc(ssize_t alignment, ssize_t size) {
+    size_t align = alignment < (ssize_t)sizeof(void *) ? sizeof(void *) : (size_t)alignment;
+    if ((align & (align - 1)) != 0) {
+        size_t p2 = sizeof(void *);
+        while (p2 < align) p2 <<= 1;
+        align = p2;
+    }
+    void *p = NULL;
+    size_t sz = size <= 0 ? 1 : (size_t)size;
+    if (posix_memalign(&p, align, sz) != 0) return NULL;
+    return p;
+}
+void KGEN_CompilerRT_AlignedFree(void *ptr) {
+    free(ptr);
+}
+EOF
+  clang -c -O1 -fsanitize=address "$TMP_DIR/kgen_shim.c" -o "$TMP_DIR/kgen_shim.o"
+  ASAN_FLAGS="-Xlinker $TMP_DIR/kgen_shim.o"
+  ASAN_RT="$(clang -print-file-name=libclang_rt.asan_osx_dynamic.dylib)"
+  ASAN_SYM="$(nm -gU "$ASAN_RT" | awk "/___asan_version_mismatch_check/{print \\$3; exit}")"
+  if [ -n "$ASAN_SYM" ]; then
+    ASAN_FLAGS="$ASAN_FLAGS -Xlinker -alias -Xlinker $ASAN_SYM -Xlinker ___asan_version_mismatch_check_v8"
+  fi
+fi
+for f in tests/test_core.mojo tests/test_types_and_codec.mojo tests/test_ergonomics.mojo tests/test_reflection_and_ergonomics.mojo tests/test_transactions_and_concurrency.mojo tests/test_hardening.mojo; do
+  echo "=== ASan+LSan: $f ==="
+  mojo build --sanitize address -O1 -I package $ASAN_FLAGS "$f" -o "$TMP_DIR/asan_bin"
+  if [ "$(uname -s)" = "Linux" ]; then
+    ASAN_SO="$(ldd "$TMP_DIR/asan_bin" | grep -oE "/[^[:space:]]*asan[^[:space:]]*" | head -n 1 || true)"
+    if [ -n "$ASAN_SO" ] && [ -f "$ASAN_SO" ]; then
+      LD_PRELOAD="$ASAN_SO" ASAN_OPTIONS="detect_leaks=1:detect_stack_use_after_return=1" "$TMP_DIR/asan_bin"
+    else
+      ASAN_OPTIONS="detect_leaks=1:detect_stack_use_after_return=1" "$TMP_DIR/asan_bin"
+    fi
+  else
+    ASAN_OPTIONS="detect_leaks=0:detect_stack_use_after_return=1" "$TMP_DIR/asan_bin"
+  fi
+  rm -f "$TMP_DIR/asan_bin"
+done
+'""", depends-on = ["precompile"] }
+
+test-tsan = { cmd = """sh -eu -c '
+TMP_DIR="$(mktemp -d /tmp/moqlite_tsan.XXXXXX)"
+trap "rm -rf \\"$TMP_DIR\\"" EXIT
+TSAN_FLAGS=""
+if [ "$(uname -s)" = "Darwin" ]; then
+  cat << "EOF" > "$TMP_DIR/kgen_shim.c"
+#include <stdlib.h>
+#include <sys/types.h>
+void *KGEN_CompilerRT_AlignedAlloc(ssize_t alignment, ssize_t size) {
+    size_t align = alignment < (ssize_t)sizeof(void *) ? sizeof(void *) : (size_t)alignment;
+    if ((align & (align - 1)) != 0) {
+        size_t p2 = sizeof(void *);
+        while (p2 < align) p2 <<= 1;
+        align = p2;
+    }
+    void *p = NULL;
+    size_t sz = size <= 0 ? 1 : (size_t)size;
+    if (posix_memalign(&p, align, sz) != 0) return NULL;
+    return p;
+}
+void KGEN_CompilerRT_AlignedFree(void *ptr) {
+    free(ptr);
+}
+EOF
+  clang -c -O1 -fsanitize=thread "$TMP_DIR/kgen_shim.c" -o "$TMP_DIR/kgen_shim.o"
+  TSAN_FLAGS="-Xlinker $TMP_DIR/kgen_shim.o"
+fi
+echo "=== TSan: tests/test_transactions_and_concurrency.mojo ==="
+mojo build --sanitize thread -O1 -I package $TSAN_FLAGS tests/test_transactions_and_concurrency.mojo -o "$TMP_DIR/tsan_bin"
+if [ "$(uname -s)" = "Linux" ]; then
+  TSAN_SO="$(ldd "$TMP_DIR/tsan_bin" | grep -oE "/[^[:space:]]*tsan[^[:space:]]*" | head -n 1 || true)"
+  TSAN_PREFIX=""
+  if command -v setarch >/dev/null 2>&1 && setarch "$(uname -m)" -R true 2>/dev/null; then
+    TSAN_PREFIX="setarch $(uname -m) -R"
+  fi
+  if [ -n "$TSAN_SO" ] && [ -f "$TSAN_SO" ]; then
+    LD_PRELOAD="$TSAN_SO" TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1" $TSAN_PREFIX "$TMP_DIR/tsan_bin"
+  else
+    TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1" $TSAN_PREFIX "$TMP_DIR/tsan_bin"
+  fi
+else
+  TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1" "$TMP_DIR/tsan_bin"
+fi
+'""", depends-on = ["precompile"] }
+
+test-pixi-build = """sh -eu -c '
+REPO_DIR="$(pwd)"
+PIXI_BIN="${PIXI_EXE:-$(command -v pixi)}"
+TMP_DIR="$(mktemp -d /tmp/moqlite_pixi_build_consumer.XXXXXX)"
+trap "rm -rf \\"$TMP_DIR\\"" EXIT
+
+cat <<EOF > "$TMP_DIR/pixi.toml"
+[workspace]
+name = "moqlite-pixi-build-consumer"
+version = "0.1.0"
+channels = ["https://conda.modular.com/max/", "conda-forge"]
+platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
+preview = ["pixi-build"]
+
+[dependencies]
+mojo = "==1.3.0"
+moqlite = { path = "$REPO_DIR" }
+EOF
+
+cp "$REPO_DIR/tests/test_mojoc_consumer.mojo" "$TMP_DIR/main.mojo"
+
+PATH="${PATH#$REPO_DIR/.pixi/envs/default/bin:}"
+export PATH
+unset PIXI_PROJECT_MANIFEST PIXI_PROJECT_NAME PIXI_PROJECT_ROOT PIXI_PROJECT_VERSION \
+      PIXI_WORKSPACE_MANIFEST PIXI_WORKSPACE_NAME PIXI_WORKSPACE_ROOT PIXI_WORKSPACE_VERSION \
+      PIXI_ENVIRONMENT_NAME PIXI_ENVIRONMENT_PLATFORMS PIXI_IN_SHELL PIXI_PROMPT \
+      CONDA_DEFAULT_ENV CONDA_PREFIX CONDA_SHLVL MODULAR_HOME
+
+mkdir -p "$TMP_DIR/out"
+(cd "$REPO_DIR" && "$PIXI_BIN" build -o "$TMP_DIR/out")
+ls "$TMP_DIR/out"/moqlite-*.conda >/dev/null
+
+cd "$TMP_DIR"
+"$PIXI_BIN" install
+test -f "$TMP_DIR/.pixi/envs/default/lib/mojo/moqlite.mojoc"
+test ! -f "$TMP_DIR/.pixi/envs/default/lib/mojo/perno.mojoc"
+test ! -f "$TMP_DIR/.pixi/envs/default/lib/mojo/moqlite_perno.mojoc"
+python3 - "$TMP_DIR/.pixi/envs/default/conda-meta" << "PY"
+import glob, json, sys
+meta_dir = sys.argv[1]
+assert len(glob.glob(meta_dir + "/perno-*.json")) == 0, "perno leaked into core consumer!"
+assert len(glob.glob(meta_dir + "/moqlite-perno-*.json")) == 0, "moqlite-perno leaked into core consumer!"
+matches = glob.glob(meta_dir + "/moqlite-*.json")
+assert len(matches) == 1, f"Expected 1 moqlite conda-meta json, got {matches}"
+meta = json.load(open(matches[0], encoding="utf-8"))
+print("Installed moqlite metadata:", meta["name"], meta["version"], "depends=", meta.get("depends", []))
+assert meta["name"] == "moqlite"
+assert meta["version"] == "1.3.0"
+files = meta.get("files", [])
+assert "lib/mojo/moqlite.mojoc" in files, f"Missing moqlite.mojoc in files: {files}"
+depends = meta.get("depends", [])
+assert any(d == "mojo-compiler ==1.3.0" or (d.startswith("mojo-compiler ==1.3.0 ") and ".dev" not in d) for d in depends), f"Expected exact mojo-compiler ==1.3.0 pin in depends: {depends}"
+assert any(d.split()[0] == "libsqlite" and ">=3.40" in d for d in depends), f"Expected libsqlite >=3.40 in depends: {depends}"
+forbidden = ("perno", "python", "hatchling", "pytest", "uv", "pip", "twine")
+for dep in depends:
+    assert dep.split()[0].lower() not in forbidden, f"Forbidden runtime dep: {dep!r}"
+print("OK: moqlite .conda metadata verified.")
+PY
+"$PIXI_BIN" run mojo run --Werror main.mojo
+"$PIXI_BIN" run mojo build --Werror -O3 main.mojo -o "$TMP_DIR/consumer_bin"
+"$TMP_DIR/consumer_bin"
+'"""
+
+bench = { cmd = """sh -eu -c '
+TMP_DIR="$(mktemp -d /tmp/moqlite_bench.XXXXXX)"
+trap "rm -rf \\"$TMP_DIR\\"" EXIT
+mojo build --Werror -O3 -I package tests/bench_sqlite.mojo -o "$TMP_DIR/bench_bin"
+"$TMP_DIR/bench_bin"
+'""", depends-on = ["precompile"] }
+
 tests = { depends-on = [
     "test-core",
+    "test-types",
     "test-ergonomics",
+    "test-reflection",
+    "test-transactions",
+    "test-hardening",
+] }
+
+test-all = { depends-on = [
+    "tests",
+    "test-alloc-spy",
+    "test-mojoc",
+    "test-compat-audit",
+    "test-compile-fail",
+    "test-docs",
 ] }
