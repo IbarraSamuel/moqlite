@@ -1,0 +1,56 @@
+[workspace]
+name = "moqlite"
+version = "1.3.0"
+authors = ["Samuel Ibarra <ing.samuelibarra@gmail.com>"]
+channels = ["https://conda.modular.com/max/", "conda-forge"]
+platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
+preview = ["pixi-build"]
+
+[package]
+name = "moqlite"
+version = "1.3.0"
+description = "High-performance, zero-dlsym-overhead SQLite3 FFI wrapper with RAII transactions and compile-time reflection for Mojo."
+license = "MIT"
+license-file = "LICENSE"
+homepage = "https://github.com/IbarraSamuel/moqlite"
+repository = "https://github.com/IbarraSamuel/moqlite"
+readme = "README.md"
+
+[package.build]
+backend = { name = "pixi-build-mojo", version = ">=0.3.0,<1" }
+
+[package.build.config.pkg]
+name = "moqlite"
+path = "src"
+format = "precompiled"
+extra-args = ["--Werror"]
+
+[package.host-dependencies]
+mojo-compiler = "==1.3.0"
+
+[package.run-dependencies]
+libsqlite = ">=3.40"
+
+[dependencies]
+mojo = "==1.3.0"
+libsqlite = ">=3.40"
+
+[feature.perno.dependencies]
+perno = { git = "https://github.com/IbarraSamuel/perno", tag = "v1.3.2" }
+
+[environments]
+default = { solve-group = "default" }
+perno = { features = ["perno"], solve-group = "perno" }
+
+[tasks]
+precompile = "mkdir -p package && mojo precompile src/ -o package/moqlite.mojoc"
+format = "mojo format src/ tests/"
+
+test-core = { cmd = "mojo run -I package tests/test_core.mojo", depends-on = ["precompile"] }
+test-ergonomics = { cmd = "mojo run -I package tests/test_ergonomics.mojo", depends-on = ["precompile"] }
+bench = { cmd = "mojo run -I package tests/bench_sqlite.mojo", depends-on = ["precompile"] }
+
+tests = { depends-on = [
+    "test-core",
+    "test-ergonomics",
+] }
