@@ -89,6 +89,9 @@ def _decoded_bytes_eq(
     bytes: ImmSpan[Byte, _], start: Int, length: Int, target: StaticString
 ) -> Bool:
     """Compare a single-pass SQLite `%XX`-decoded byte slice against `target`.
+
+    Stops at `%00` (`0x00`) to match SQLite's NUL-terminated C-string URI
+    parsing.
     """
     var tb = target.as_bytes()
     var tlen = len(tb)
@@ -107,6 +110,8 @@ def _decoded_bytes_eq(
                 i += 1
         else:
             i += 1
+        if out_b == Byte(0):
+            break
         if j >= tlen or out_b != tb[j]:
             return False
         j += 1
@@ -119,7 +124,7 @@ def _is_memory_url(database_url: StringSpan, uri_opt: Bool) -> Bool:
     var is_uri = uri_opt or norm[1]
     if path == "" or path == ":memory:":
         return True
-    if not is_uri:
+    if not is_uri or not path.startswith("file:"):
         return False
     # SQLite URI grammar: file:[//authority]<path>?<query>#<fragment>
     var body = path.removeprefix("file:")
@@ -157,6 +162,7 @@ def _is_memory_url(database_url: StringSpan, uri_opt: Bool) -> Bool:
         bytes, path_start, path_len, ":memory:"
     ):
         return True
+    var last_mode_memory = False
     if q_idx >= 0:
         var seg_start = q_idx + 1
         var i = seg_start
@@ -167,19 +173,15 @@ def _is_memory_url(database_url: StringSpan, uri_opt: Bool) -> Bool:
                     if bytes[k] == Byte(0x3D):  # '='
                         eq_idx = k
                         break
-                if (
-                    eq_idx >= 0
-                    and _decoded_bytes_eq(
-                        bytes, seg_start, eq_idx - seg_start, "mode"
-                    )
-                    and _decoded_bytes_eq(
+                if eq_idx >= 0 and _decoded_bytes_eq(
+                    bytes, seg_start, eq_idx - seg_start, "mode"
+                ):
+                    last_mode_memory = _decoded_bytes_eq(
                         bytes, eq_idx + 1, i - eq_idx - 1, "memory"
                     )
-                ):
-                    return True
                 seg_start = i + 1
             i += 1
-    return False
+    return last_mode_memory
 
 
 # --- Pool configuration ---

@@ -132,6 +132,8 @@ def entry(mut io: FiberIo[DefaultProactor]) raises -> Bool:
     var outer_src = StopSource()
     var timeout_guard = TimeoutStopGuard()
     _ = timeout_guard.arm(io.worker(), Duration.ms(25), outer_src.token())
+    # Pass timeout_guard.token() (combined deadline + outer stop token).
+    db.exec(io, "SELECT 1;", stop_token=timeout_guard.token())
     timeout_guard.disarm(io.worker())
     # CRITICAL: anchor StopSource past every use of its token!
     _ = outer_src
