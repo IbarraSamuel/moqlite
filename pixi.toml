@@ -313,7 +313,6 @@ perno_pat = re.compile(
     r")"
 )
 TEMPLATE_PREFIXES = {"t", "T", "rt", "rT", "Rt", "RT", "tr", "tR", "Tr", "TR"}
-RAW_PREFIXES = {"r", "R", "rt", "rT", "Rt", "RT", "tr", "tR", "Tr", "TR"}
 
 def _string_prefix(text: str, quote_idx: int) -> str:
     j = quote_idx
@@ -333,11 +332,11 @@ def code_segments(text: str):
     n = len(text)
     out = []
 
-    def scan_string(i: int, lineno: int, quote: str, is_template: bool, is_raw: bool):
+    def scan_string(i: int, lineno: int, quote: str, is_template: bool):
         qlen = len(quote)
         while i < n:
             ch = text[i]
-            if not is_raw and ch == "\\\\" and i + 1 < n:
+            if ch == "\\\\" and i + 1 < n:
                 if text[i + 1] == "\\r" and i + 2 < n and text[i + 2] == "\\n":
                     lineno += 1
                     i += 3
@@ -381,6 +380,8 @@ def code_segments(text: str):
             if ch == "\\\\":
                 step = _is_line_continuation(text, i)
                 if step:
+                    if buf and not buf[-1].isspace():
+                        buf.append(" ")
                     i += step
                     lineno += 1
                     continue
@@ -405,21 +406,19 @@ def code_segments(text: str):
             if text.startswith("\\"\\"\\"", i) or text.startswith("\\x27\\x27\\x27", i):
                 prefix = _string_prefix(text, i)
                 is_tpl = prefix in TEMPLATE_PREFIXES
-                is_raw = prefix in RAW_PREFIXES
                 if not buf:
                     seg_lineno = lineno
                 buf.append("\\"\\"")
                 quote = text[i : i + 3]
-                i, lineno = scan_string(i + 3, lineno, quote, is_tpl, is_raw)
+                i, lineno = scan_string(i + 3, lineno, quote, is_tpl)
                 continue
             if ch == "\\"" or ch == "\\x27":
                 prefix = _string_prefix(text, i)
                 is_tpl = prefix in TEMPLATE_PREFIXES
-                is_raw = prefix in RAW_PREFIXES
                 if not buf:
                     seg_lineno = lineno
                 buf.append("\\"\\"")
-                i, lineno = scan_string(i + 1, lineno, ch, is_tpl, is_raw)
+                i, lineno = scan_string(i + 1, lineno, ch, is_tpl)
                 continue
             if ch == "(":
                 paren_depth += 1
