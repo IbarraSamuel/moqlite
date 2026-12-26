@@ -2,7 +2,7 @@
 
 from std.ffi import c_int, external_call
 from std.os import getenv, remove
-from std.os.path import exists
+from std.os.path import exists, realpath
 from std.testing import (
     TestSuite,
     assert_equal,
@@ -37,8 +37,15 @@ from moqlite import (
 )
 
 
+def _temp_dir_prefix() -> String:
+    var raw = getenv("TMPDIR", "/tmp")
+    if raw.byte_length() == 0:
+        return String("/tmp")
+    return String(raw.rstrip("/"))
+
+
 def _temp_db_path(tag: StaticString) -> String:
-    var tmp_dir = getenv("TMPDIR", "/tmp")
+    var tmp_dir = _temp_dir_prefix()
     var pid = Int(external_call["getpid", c_int]())
     return String(t"{tmp_dir}/moqlite_{pid}_{tag}.db")
 
@@ -703,27 +710,29 @@ def test_sqlite_file_uri_normalization() raises:
         assert_false(exists("file:x.db"))
 
         var db1 = Database.open(String(t"sqlite:file:{y1}?mode=rwc"))
-        assert_equal(_main_db_file(db1), y1)
+        var y1_real = realpath(y1)
+        assert_equal(_main_db_file(db1), y1_real)
         db1^.close()
 
         var db1_plain = Database.open(String(t"sqlite:file:{y1}"))
-        assert_equal(_main_db_file(db1_plain), y1)
+        assert_equal(_main_db_file(db1_plain), y1_real)
         db1_plain^.close()
 
         var db2 = Database.open(String(t"sqlite://file:{y2}?mode=rwc"))
-        assert_equal(_main_db_file(db2), y2)
+        assert_equal(_main_db_file(db2), realpath(y2))
         db2^.close()
 
         var db3 = Database.open(String(t"sqlite:file://{y3}?mode=rwc"))
-        assert_equal(_main_db_file(db3), y3)
+        assert_equal(_main_db_file(db3), realpath(y3))
         db3^.close()
 
         var db4_q = Database.open(String(t"sqlite://{y4}?mode=rwc"))
-        assert_equal(_main_db_file(db4_q), y4)
+        var y4_real = realpath(y4)
+        assert_equal(_main_db_file(db4_q), y4_real)
         db4_q^.close()
 
         var db4 = Database.open(String(t"sqlite://{y4}"))
-        assert_equal(_main_db_file(db4), y4)
+        assert_equal(_main_db_file(db4), y4_real)
         db4^.close()
 
         assert_false(exists(String(t"file:{y1}")))

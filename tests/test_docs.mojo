@@ -16,6 +16,13 @@ def _cleanup_file(path: String):
             pass
 
 
+def _temp_dir_prefix() -> String:
+    var raw = getenv("TMPDIR", "/tmp")
+    if raw.byte_length() == 0:
+        return String("/tmp")
+    return String(raw.rstrip("/"))
+
+
 def _compile_doc_block(
     doc_path: String,
     block_idx: Int,
@@ -23,7 +30,7 @@ def _compile_doc_block(
     expect_fail: Bool,
     include_flags: String,
 ) raises:
-    var tmp_dir = getenv("TMPDIR", "/tmp")
+    var tmp_dir = _temp_dir_prefix()
     var pid = Int(external_call["getpid", c_int]())
     var src_path = String(t"{tmp_dir}/moqlite_doc_{pid}_{block_idx}.mojo")
     var out_bin = String(t"{tmp_dir}/moqlite_doc_{pid}_{block_idx}_bin")

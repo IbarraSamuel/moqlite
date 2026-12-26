@@ -15,8 +15,15 @@ def _cleanup_file(path: String):
             pass
 
 
+def _temp_dir_prefix() -> String:
+    var raw = getenv("TMPDIR", "/tmp")
+    if raw.byte_length() == 0:
+        return String("/tmp")
+    return String(raw.rstrip("/"))
+
+
 def _temp_bin_path(tag: StaticString) -> String:
-    var tmp_dir = getenv("TMPDIR", "/tmp")
+    var tmp_dir = _temp_dir_prefix()
     var pid = Int(external_call["getpid", c_int]())
     return String(t"{tmp_dir}/moqlite_cf_{pid}_{tag}")
 
