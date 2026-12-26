@@ -220,6 +220,8 @@ def test_alloc_spy_transient_vs_static_4k_bind() raises:
         assert_equal(st.column_int64(0), Int64(1))
         st.reset()
     var transient_allocs = spy.thread_count()
+    if transient_allocs < UInt64(10):
+        spy.dump_recent()
 
     # SQLITE_STATIC on 4096B is true zero-copy -> 0 mallocs.
     spy.reset()
@@ -235,7 +237,13 @@ def test_alloc_spy_transient_vs_static_4k_bind() raises:
     _ = long_key^
     _ = db^
 
-    assert_true(transient_allocs >= UInt64(10))
+    assert_true(
+        transient_allocs >= UInt64(10),
+        String(
+            t"expected transient_allocs >= 10, got"
+            t" transient={transient_allocs}, static={static_allocs}"
+        ),
+    )
     if static_allocs != 0:
         spy.dump_recent()
     assert_equal(static_allocs, UInt64(0))

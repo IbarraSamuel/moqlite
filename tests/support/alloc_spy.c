@@ -178,6 +178,8 @@ static inline void spy_record_free(void) {
 
 #if defined(__APPLE__)
 
+#include <malloc/malloc.h>
+
 extern void *KGEN_CompilerRT_AlignedAlloc(ssize_t alignment, ssize_t size);
 extern void KGEN_CompilerRT_AlignedFree(void *ptr);
 
@@ -322,6 +324,79 @@ static void spy_KGEN_CompilerRT_AlignedFree(void *ptr) {
     KGEN_CompilerRT_AlignedFree(ptr);
 }
 
+static void *spy_malloc_zone_malloc(malloc_zone_t *zone, size_t size) {
+    if (t_in_hook == 0) {
+        t_in_hook = 1;
+        spy_record_alloc("malloc_zone_malloc", size);
+        void *res = malloc_zone_malloc(zone, size);
+        if (res != NULL) {
+            spy_live_inc();
+        }
+        t_in_hook = 0;
+        return res;
+    }
+    return malloc_zone_malloc(zone, size);
+}
+
+static void *spy_malloc_zone_calloc(malloc_zone_t *zone, size_t num_items, size_t size) {
+    if (t_in_hook == 0) {
+        t_in_hook = 1;
+        spy_record_alloc("malloc_zone_calloc", num_items * size);
+        void *res = malloc_zone_calloc(zone, num_items, size);
+        if (res != NULL) {
+            spy_live_inc();
+        }
+        t_in_hook = 0;
+        return res;
+    }
+    return malloc_zone_calloc(zone, num_items, size);
+}
+
+static void *spy_malloc_zone_realloc(malloc_zone_t *zone, void *ptr, size_t size) {
+    if (t_in_hook == 0) {
+        t_in_hook = 1;
+        spy_record_alloc("malloc_zone_realloc", size);
+        void *res = malloc_zone_realloc(zone, ptr, size);
+        if (ptr == NULL) {
+            if (res != NULL) {
+                spy_live_inc();
+            }
+        } else if (size == 0 && res == NULL) {
+            spy_live_dec();
+        }
+        t_in_hook = 0;
+        return res;
+    }
+    return malloc_zone_realloc(zone, ptr, size);
+}
+
+static void *spy_malloc_zone_memalign(malloc_zone_t *zone, size_t alignment, size_t size) {
+    if (t_in_hook == 0) {
+        t_in_hook = 1;
+        spy_record_alloc("malloc_zone_memalign", size);
+        void *res = malloc_zone_memalign(zone, alignment, size);
+        if (res != NULL) {
+            spy_live_inc();
+        }
+        t_in_hook = 0;
+        return res;
+    }
+    return malloc_zone_memalign(zone, alignment, size);
+}
+
+static void spy_malloc_zone_free(malloc_zone_t *zone, void *ptr) {
+    if (t_in_hook == 0) {
+        t_in_hook = 1;
+        if (ptr != NULL) {
+            spy_record_free();
+        }
+        malloc_zone_free(zone, ptr);
+        t_in_hook = 0;
+        return;
+    }
+    malloc_zone_free(zone, ptr);
+}
+
 DYLD_INTERPOSE(spy_malloc, malloc)
 DYLD_INTERPOSE(spy_calloc, calloc)
 DYLD_INTERPOSE(spy_realloc, realloc)
@@ -331,6 +406,11 @@ DYLD_INTERPOSE(spy_posix_memalign, posix_memalign)
 DYLD_INTERPOSE(spy_aligned_alloc, aligned_alloc)
 DYLD_INTERPOSE(spy_KGEN_CompilerRT_AlignedAlloc, KGEN_CompilerRT_AlignedAlloc)
 DYLD_INTERPOSE(spy_KGEN_CompilerRT_AlignedFree, KGEN_CompilerRT_AlignedFree)
+DYLD_INTERPOSE(spy_malloc_zone_malloc, malloc_zone_malloc)
+DYLD_INTERPOSE(spy_malloc_zone_calloc, malloc_zone_calloc)
+DYLD_INTERPOSE(spy_malloc_zone_realloc, malloc_zone_realloc)
+DYLD_INTERPOSE(spy_malloc_zone_memalign, malloc_zone_memalign)
+DYLD_INTERPOSE(spy_malloc_zone_free, malloc_zone_free)
 
 __attribute__((constructor))
 static void moqlite_alloc_spy_darwin_ctor(void) {
