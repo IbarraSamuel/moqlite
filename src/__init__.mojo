@@ -9,6 +9,7 @@ from .constants import (
     Null,
     OpenOptions,
     SQLITE_ABORT,
+    SQLITE_AUTH,
     SQLITE_BUSY,
     SQLITE_BUSY_RECOVERY,
     SQLITE_BUSY_SNAPSHOT,
@@ -24,25 +25,30 @@ from .constants import (
     SQLITE_CORRUPT,
     SQLITE_DONE,
     SQLITE_ERROR,
+    SQLITE_FORMAT,
     SQLITE_FULL,
     SQLITE_INTERRUPT,
+    SQLITE_IOERR,
     SQLITE_LOCKED,
     SQLITE_MISMATCH,
     SQLITE_MISUSE,
     SQLITE_NOMEM,
+    SQLITE_NOTADB,
     SQLITE_OK,
     SQLITE_PERM,
+    SQLITE_RANGE,
     SQLITE_READONLY,
     SQLITE_READONLY_CANTLOCK,
     SQLITE_READONLY_DBMOVED,
     SQLITE_READONLY_RECOVERY,
     SQLITE_ROW,
+    SQLITE_SCHEMA,
     SQLITE_TOOBIG,
     Synchronous,
     ThreadMode,
     TransactionMode,
 )
-from .database import Database, Savepoint, Transaction
+from .database import Database, InterruptHandle, Savepoint, Transaction
 from .error import SqliteError
 from .row import Row
 from .statement import MappedRowReader, RowIter, Statement

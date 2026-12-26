@@ -1,17 +1,31 @@
 """Cached C-ABI function pointer table for `libsqlite3`.
 
-Resolves all `sqlite3_*` symbols ONCE when opening a `Database`, avoiding
-per-call `dlsym` + `dlerror` + dynamic linker lock overhead while preserving
-full Mojo origin tracking on every argument passed across the C ABI boundary.
+Resolves all `sqlite3_*` symbols once process-wide for the default `libsqlite3`
+(cached in a lock-free atomic BSS slot) and per custom `library_path` handle,
+avoiding per-call `dlsym` + `dlerror` + dynamic linker lock overhead while
+preserving full Mojo origin tracking on every argument passed across the C ABI
+boundary.
 """
 
-from std.ffi import OwnedDLHandle, c_char, c_int
-from std.memory import ImmPointer, MutPointer, Pointer
+from std.ffi import OwnedDLHandle, RTLD, c_char, c_int
+from std.memory import (
+    Allocation,
+    ImmPointer,
+    Layout,
+    Pointer,
+    alloc,
+    dealloc,
+)
 from std.os import getenv
 from std.sys.info import CompilationTarget
 
+from ._compat import (
+    atomic_cas_acq_rel_uint,
+    atomic_load_acquire_uint,
+    default_sqlite_api_slot,
+)
 from .constants import SQLITE_CANTOPEN
-from .error import SqliteError
+from .error import SqliteError, _reject_interior_nul
 
 
 @fieldwise_init
@@ -78,8 +92,9 @@ def _open_sqlite_lib(
     custom_path: Optional[String],
 ) raises SqliteError -> OwnedDLHandle:
     if case .some(ref p) = custom_path:
+        _reject_interior_nul(p.as_bytes(), "open", "Library path")
         try:
-            return OwnedDLHandle(p)
+            return OwnedDLHandle(p, flags=RTLD.NOW | RTLD.LOCAL)
         except err:
             raise SqliteError.library(
                 "dlopen", String(err), code=SQLITE_CANTOPEN
@@ -94,11 +109,11 @@ def _open_sqlite_lib(
     if conda_prefix.byte_length() > 0:
         var conda_lib = String(t"{conda_prefix}/lib/{lib_name}")
         try:
-            return OwnedDLHandle(conda_lib)
+            return OwnedDLHandle(conda_lib, flags=RTLD.NOW | RTLD.LOCAL)
         except:
             pass
     try:
-        return OwnedDLHandle(lib_name)
+        return OwnedDLHandle(lib_name, flags=RTLD.NOW | RTLD.LOCAL)
     except err:
         raise SqliteError.library("dlopen", String(err), code=SQLITE_CANTOPEN)
 
@@ -164,6 +179,9 @@ struct _SqliteApi(Movable):
     var backup_init: _CSym[Int]
     var backup_step: _CSym[c_int]
     var backup_finish: _CSym[c_int]
+    var changes64: _CSym[Int64]
+    var total_changes64: _CSym[Int64]
+    var sql: _CSym[Optional[ImmPointer[c_char, ImmUntrackedOrigin]]]
 
     def __init__(
         out self, custom_path: Optional[String] = None
@@ -232,4 +250,72 @@ struct _SqliteApi(Movable):
         self.backup_init = _resolve[Int](lib, "sqlite3_backup_init")
         self.backup_step = _resolve[c_int](lib, "sqlite3_backup_step")
         self.backup_finish = _resolve[c_int](lib, "sqlite3_backup_finish")
+        self.changes64 = _resolve[Int64](lib, "sqlite3_changes64")
+        self.total_changes64 = _resolve[Int64](lib, "sqlite3_total_changes64")
+        self.sql = _resolve[Optional[ImmPointer[c_char, ImmUntrackedOrigin]]](
+            lib, "sqlite3_sql"
+        )
         self._lib = lib^
+
+
+def _alloc_sqlite_api(
+    var api: _SqliteApi,
+) -> ImmPointer[_SqliteApi, ImmUnsafeUntrackedOrigin]:
+    var a = alloc[_SqliteApi](Layout[_SqliteApi](length=1))
+    var raw = a^.unsafe_leak()
+    raw.unsafe_write(api^)
+    return raw.unsafe_mut_cast[False]().unsafe_origin_cast[
+        ImmUnsafeUntrackedOrigin
+    ]()
+
+
+def _release_sqlite_api(
+    api: ImmPointer[_SqliteApi, ImmUnsafeUntrackedOrigin], owns_api: Bool
+):
+    if owns_api:
+        var mp = api.unsafe_mut_cast[True]().unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        mp.unsafe_deinit_pointee()
+        dealloc(
+            Allocation[_SqliteApi](
+                unsafe_owned_ptr=mp,
+                layout=Layout[_SqliteApi](length=1),
+            )
+        )
+
+
+def _acquire_sqlite_api(
+    custom_path: Optional[String],
+) raises SqliteError -> Tuple[
+    ImmPointer[_SqliteApi, ImmUnsafeUntrackedOrigin], Bool
+]:
+    if Bool(custom_path):
+        return (_alloc_sqlite_api(_SqliteApi(custom_path)), True)
+
+    var slot = default_sqlite_api_slot()
+    var cached = atomic_load_acquire_uint(slot)
+    if cached != 0:
+        return (
+            ImmPointer[_SqliteApi, ImmUnsafeUntrackedOrigin](
+                unsafe_from_address=Int(cached)
+            ),
+            False,
+        )
+
+    var candidate = _alloc_sqlite_api(_SqliteApi(None))
+    var expected: UInt = 0
+    if atomic_cas_acq_rel_uint(slot, expected, UInt(Int(candidate))):
+        return (candidate, False)
+    if expected != 0:
+        # Lost init race: drop our duplicate table & refcounted OwnedDLHandle.
+        _release_sqlite_api(candidate, True)
+        return (
+            ImmPointer[_SqliteApi, ImmUnsafeUntrackedOrigin](
+                unsafe_from_address=Int(expected)
+            ),
+            False,
+        )
+    # Comptime interpreter fallback (CAS returns False with expected == 0):
+    # avoid null pointer reconstruction and leak.
+    return (candidate, True)

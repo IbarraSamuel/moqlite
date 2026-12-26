@@ -1,15 +1,28 @@
 """Lightweight `Row` view and compile-time reflection row-to-struct decoding."""
 
-from std.builtin.enum_like import EnumLike
-from std.builtin.rebind import downcast
-from std.builtin.tuple import __TupleLike
-from std.builtin.variadics import TypeList
+from ._compat import (
+    EnumLike,
+    TypeList,
+    __TupleLike,
+    downcast,
+    is_stdlib_optional,
+)
 from std.collections import Array, ImmSpan, List
 from std.ffi import CStringSpan, c_int
 from std.memory import ImmPointer, MaybeUninit, Pointer, unsafe_memcpy
+from std.sys import size_of
 
 from .attr import _field_column_name, _field_is_skipped, _write_skipped_default
-from .constants import ColumnType, SQLITE_MISMATCH, SQLITE_NULL
+from .constants import (
+    ColumnType,
+    SQLITE_BLOB,
+    SQLITE_FLOAT,
+    SQLITE_INTEGER,
+    SQLITE_MISMATCH,
+    SQLITE_NULL,
+    SQLITE_RANGE,
+    SQLITE_TEXT,
+)
 from .error import SqliteError
 from .ffi import _SqliteApi
 from .value import FromSql, SqlValue
@@ -32,7 +45,7 @@ comptime _is_sql_scalar[T: AnyType]: Bool = (
     or T == String
     or T == List[Byte]
     or T == SqlValue
-    or reflect[T].base_name() == "Optional"
+    or is_stdlib_optional[T]()
     or conforms_to(T, FromSql)
 )
 
@@ -55,8 +68,15 @@ def _destroy_partial_row_struct[
 
 
 @inline(.always)
+def _clamp_col_index(col: Int) -> c_int:
+    if col < 0 or col > Int(Int32.max):
+        return c_int(-1)
+    return c_int(col)
+
+
+@inline(.always)
 def _col_is_null(api: _SqliteApi, stmt: Int, col: Int) -> Bool:
-    return api.column_type(stmt, c_int(col)) == SQLITE_NULL
+    return api.column_type(stmt, _clamp_col_index(col)) == SQLITE_NULL
 
 
 @inline(.always)
@@ -75,19 +95,20 @@ def _copy_blob(bytes: ImmSpan[Byte, _]) -> List[Byte]:
 def _col_bytes[
     origin: ImmOrigin
 ](api: _SqliteApi, stmt: Int, col: Int) -> ImmSpan[Byte, origin]:
-    if _col_is_null(api, stmt, col):
+    var c_col = _clamp_col_index(col)
+    if api.column_type(stmt, c_col) == SQLITE_NULL:
         # SAFETY: Zero-length span never dereferences the dangling pointer.
         return ImmSpan[Byte, origin](
             unsafe_ptr=ImmPointer[Byte, origin].unsafe_dangling(),
             length=0,
         )
-    guard case .some(ptr) = api.column_text(stmt, c_int(col)) else:
+    guard case .some(ptr) = api.column_text(stmt, c_col) else:
         # SAFETY: Zero-length span never dereferences the dangling pointer.
         return ImmSpan[Byte, origin](
             unsafe_ptr=ImmPointer[Byte, origin].unsafe_dangling(),
             length=0,
         )
-    var n = Int(api.column_bytes(stmt, c_int(col)))
+    var n = Int(api.column_bytes(stmt, c_col))
     if n <= 0:
         # SAFETY: Zero-length span never dereferences the dangling pointer.
         return ImmSpan[Byte, origin](
@@ -105,19 +126,20 @@ def _col_bytes[
 def _col_blob_bytes[
     origin: ImmOrigin
 ](api: _SqliteApi, stmt: Int, col: Int) -> ImmSpan[Byte, origin]:
-    if _col_is_null(api, stmt, col):
+    var c_col = _clamp_col_index(col)
+    if api.column_type(stmt, c_col) == SQLITE_NULL:
         # SAFETY: Zero-length span never dereferences the dangling pointer.
         return ImmSpan[Byte, origin](
             unsafe_ptr=ImmPointer[Byte, origin].unsafe_dangling(),
             length=0,
         )
-    guard case .some(ptr) = api.column_blob(stmt, c_int(col)) else:
+    guard case .some(ptr) = api.column_blob(stmt, c_col) else:
         # SAFETY: Zero-length span never dereferences the dangling pointer.
         return ImmSpan[Byte, origin](
             unsafe_ptr=ImmPointer[Byte, origin].unsafe_dangling(),
             length=0,
         )
-    var n = Int(api.column_bytes(stmt, c_int(col)))
+    var n = Int(api.column_bytes(stmt, c_col))
     if n <= 0:
         # SAFETY: Zero-length span never dereferences the dangling pointer.
         return ImmSpan[Byte, origin](
@@ -134,12 +156,13 @@ def _col_blob_bytes[
 def _decode_sql_value(api: _SqliteApi, stmt: Int, col: Int) -> SqlValue:
     """Decode column `col` dynamically into a `SqlValue` matching its SQLite storage class.
     """
-    var ctype = ColumnType.from_raw(api.column_type(stmt, c_int(col)))
+    var c_col = _clamp_col_index(col)
+    var ctype = ColumnType.from_raw(api.column_type(stmt, c_col))
     match ctype:
         case .integer:
-            return SqlValue.integer(api.column_int64(stmt, c_int(col)))
+            return SqlValue.integer(api.column_int64(stmt, c_col))
         case .float:
-            return SqlValue.float(api.column_double(stmt, c_int(col)))
+            return SqlValue.float(api.column_double(stmt, c_col))
         case .text:
             var b = _col_bytes[ImmUntrackedOrigin](api, stmt, col)
             if len(b) == 0:
@@ -153,18 +176,57 @@ def _decode_sql_value(api: _SqliteApi, stmt: Int, col: Int) -> SqlValue:
             return SqlValue.null()
 
 
+@inline(.never)
+def _type_mismatch(
+    col: Int, expected: StaticString, actual_raw: c_int
+) -> SqliteError:
+    var actual = ColumnType.from_raw(actual_raw)
+    return SqliteError.library(
+        "column",
+        String(
+            t"Type mismatch in column {col}: expected {expected}, got {actual}."
+        ),
+        code=SQLITE_MISMATCH,
+    )
+
+
+@inline(.never)
+def _int_range_error(
+    col: Int, target: StaticString, value: Int64
+) -> SqliteError:
+    return SqliteError.library(
+        "column",
+        String(
+            t"Integer value {value} in column {col} out of range for"
+            t" '{target}'."
+        ),
+        code=SQLITE_MISMATCH,
+    )
+
+
 def _decode_column[
     T: Movable & Deinitable
 ](api: _SqliteApi, stmt: Int, col: Int) raises SqliteError -> T:
     """Decode SQLite column `col` into Mojo type `T` at compile time."""
     comptime r = reflect[T]
-    comptime bname = r.base_name()
+
+    var col_count = Int(api.column_count(stmt))
+    if col < 0 or col >= col_count:
+        raise SqliteError.library(
+            "column",
+            String(
+                t"Column index {col} out of range (column count: {col_count})."
+            ),
+            code=SQLITE_RANGE,
+        )
 
     comptime if T == SqlValue:
         var sv = _decode_sql_value(api, stmt, col)
         return rebind_var[T](sv^)
 
-    comptime if bname == "Optional":
+    var raw_type = api.column_type(stmt, c_int(col))
+
+    comptime if is_stdlib_optional[T]():
         comptime assert conforms_to(T, EnumLike)
         comptime Case1 = TypeList[
             Trait=AnyType, downcast[T, EnumLike]._enum_case_types
@@ -175,16 +237,16 @@ def _decode_column[
         ]()[0]
         comptime assert conforms_to(Inner, Movable & Deinitable)
         comptime InnerMD = downcast[Inner, Movable & Deinitable]
-        if _col_is_null(api, stmt, col):
+        if raw_type == SQLITE_NULL:
             var none_val = Optional[InnerMD](None)
             return rebind_var[T](none_val^)
         var inner_val = _decode_column[InnerMD](api, stmt, col)
         var some_val = Optional[InnerMD](inner_val^)
         return rebind_var[T](some_val^)
 
-    if _col_is_null(api, stmt, col):
+    if raw_type == SQLITE_NULL:
         raise SqliteError.library(
-            "decode",
+            "column",
             String(
                 t"Unexpected SQL NULL in column {col} for non-optional type"
                 t" '{r.name()}'."
@@ -194,32 +256,101 @@ def _decode_column[
 
     comptime match T:
         case == Int64:
+            if raw_type != SQLITE_INTEGER:
+                raise _type_mismatch(col, "INTEGER", raw_type)
             return rebind_var[T](api.column_int64(stmt, c_int(col)))
         case == Int:
-            return rebind_var[T](Int(api.column_int64(stmt, c_int(col))))
+            if raw_type != SQLITE_INTEGER:
+                raise _type_mismatch(col, "INTEGER", raw_type)
+            var v = api.column_int64(stmt, c_int(col))
+            comptime if size_of[Int]() < size_of[Int64]():
+                if v < Int64(Int.min) or v > Int64(Int.max):
+                    raise _int_range_error(col, "Int", v)
+            return rebind_var[T](Int(v))
         case == Int32:
-            return rebind_var[T](Int32(api.column_int64(stmt, c_int(col))))
+            if raw_type != SQLITE_INTEGER:
+                raise _type_mismatch(col, "INTEGER", raw_type)
+            var v = api.column_int64(stmt, c_int(col))
+            if v < Int64(Int32.min) or v > Int64(Int32.max):
+                raise _int_range_error(col, "Int32", v)
+            return rebind_var[T](Int32(v))
         case == Int16:
-            return rebind_var[T](Int16(api.column_int64(stmt, c_int(col))))
+            if raw_type != SQLITE_INTEGER:
+                raise _type_mismatch(col, "INTEGER", raw_type)
+            var v = api.column_int64(stmt, c_int(col))
+            if v < Int64(Int16.min) or v > Int64(Int16.max):
+                raise _int_range_error(col, "Int16", v)
+            return rebind_var[T](Int16(v))
         case == Int8:
-            return rebind_var[T](Int8(api.column_int64(stmt, c_int(col))))
+            if raw_type != SQLITE_INTEGER:
+                raise _type_mismatch(col, "INTEGER", raw_type)
+            var v = api.column_int64(stmt, c_int(col))
+            if v < Int64(Int8.min) or v > Int64(Int8.max):
+                raise _int_range_error(col, "Int8", v)
+            return rebind_var[T](Int8(v))
         case == UInt:
-            return rebind_var[T](UInt(api.column_int64(stmt, c_int(col))))
+            if raw_type != SQLITE_INTEGER:
+                raise _type_mismatch(col, "INTEGER", raw_type)
+            var v = api.column_int64(stmt, c_int(col))
+            if v < 0:
+                raise _int_range_error(col, "UInt", v)
+            comptime if size_of[UInt]() < size_of[Int64]():
+                if v > Int64(UInt.max):
+                    raise _int_range_error(col, "UInt", v)
+            return rebind_var[T](UInt(v))
         case == UInt64:
-            return rebind_var[T](UInt64(api.column_int64(stmt, c_int(col))))
+            if raw_type != SQLITE_INTEGER:
+                raise _type_mismatch(col, "INTEGER", raw_type)
+            var v = api.column_int64(stmt, c_int(col))
+            if v < 0:
+                raise _int_range_error(col, "UInt64", v)
+            return rebind_var[T](UInt64(v))
         case == UInt32:
-            return rebind_var[T](UInt32(api.column_int64(stmt, c_int(col))))
+            if raw_type != SQLITE_INTEGER:
+                raise _type_mismatch(col, "INTEGER", raw_type)
+            var v = api.column_int64(stmt, c_int(col))
+            if v < 0 or v > Int64(UInt32.max):
+                raise _int_range_error(col, "UInt32", v)
+            return rebind_var[T](UInt32(v))
         case == UInt16:
-            return rebind_var[T](UInt16(api.column_int64(stmt, c_int(col))))
+            if raw_type != SQLITE_INTEGER:
+                raise _type_mismatch(col, "INTEGER", raw_type)
+            var v = api.column_int64(stmt, c_int(col))
+            if v < 0 or v > Int64(UInt16.max):
+                raise _int_range_error(col, "UInt16", v)
+            return rebind_var[T](UInt16(v))
         case == UInt8:
-            return rebind_var[T](UInt8(api.column_int64(stmt, c_int(col))))
+            if raw_type != SQLITE_INTEGER:
+                raise _type_mismatch(col, "INTEGER", raw_type)
+            var v = api.column_int64(stmt, c_int(col))
+            if v < 0 or v > Int64(UInt8.max):
+                raise _int_range_error(col, "UInt8", v)
+            return rebind_var[T](UInt8(v))
         case == Bool:
+            if raw_type != SQLITE_INTEGER:
+                raise _type_mismatch(col, "INTEGER", raw_type)
             return rebind_var[T](api.column_int64(stmt, c_int(col)) != 0)
         case == Float64:
-            return rebind_var[T](api.column_double(stmt, c_int(col)))
+            if raw_type == SQLITE_FLOAT:
+                return rebind_var[T](api.column_double(stmt, c_int(col)))
+            if raw_type == SQLITE_INTEGER:
+                return rebind_var[T](
+                    Float64(api.column_int64(stmt, c_int(col)))
+                )
+            raise _type_mismatch(col, "REAL or INTEGER", raw_type)
         case == Float32:
-            return rebind_var[T](Float32(api.column_double(stmt, c_int(col))))
+            if raw_type == SQLITE_FLOAT:
+                return rebind_var[T](
+                    Float32(api.column_double(stmt, c_int(col)))
+                )
+            if raw_type == SQLITE_INTEGER:
+                return rebind_var[T](
+                    Float32(api.column_int64(stmt, c_int(col)))
+                )
+            raise _type_mismatch(col, "REAL or INTEGER", raw_type)
         case == String:
+            if raw_type != SQLITE_TEXT:
+                raise _type_mismatch(col, "TEXT", raw_type)
             var b = _col_bytes[ImmUntrackedOrigin](api, stmt, col)
             if len(b) == 0:
                 var empty = String("")
@@ -228,6 +359,8 @@ def _decode_column[
             var s = String(StringSpan(unsafe_from_utf8=b))
             return rebind_var[T](s^)
         case == List[Byte]:
+            if raw_type != SQLITE_BLOB:
+                raise _type_mismatch(col, "BLOB", raw_type)
             var b = _col_blob_bytes[ImmUntrackedOrigin](api, stmt, col)
             var out = _copy_blob(b)
             return rebind_var[T](out^)
@@ -482,12 +615,14 @@ struct Row[origin: ImmOrigin](TrivialRegisterPassable):
     @inline(.always)
     def column_type(self, col: Int) -> ColumnType:
         return ColumnType.from_raw(
-            self._api[].column_type(self._stmt, c_int(col))
+            self._api[].column_type(self._stmt, _clamp_col_index(col))
         )
 
     @inline(.always)
     def column_name(self, col: Int) -> StringSpan[Self.origin]:
-        if case .some(p) = self._api[].column_name(self._stmt, c_int(col)):
+        if case .some(p) = self._api[].column_name(
+            self._stmt, _clamp_col_index(col)
+        ):
             # SAFETY: `sqlite3_column_name` returns a NUL-terminated UTF-8
             # string valid for `Self.origin` (the statement's borrow).
             return StringSpan[Self.origin](
@@ -514,7 +649,7 @@ struct Row[origin: ImmOrigin](TrivialRegisterPassable):
 
     @inline(.always)
     def get_int64(self, col: Int) -> Int64:
-        return self._api[].column_int64(self._stmt, c_int(col))
+        return self._api[].column_int64(self._stmt, _clamp_col_index(col))
 
     @inline(.always)
     def get_int(self, col: Int) -> Int:
@@ -528,7 +663,7 @@ struct Row[origin: ImmOrigin](TrivialRegisterPassable):
 
     @inline(.always)
     def get_float64(self, col: Int) -> Float64:
-        return self._api[].column_double(self._stmt, c_int(col))
+        return self._api[].column_double(self._stmt, _clamp_col_index(col))
 
     @inline(.always)
     def get_optional_float64(self, col: Int) -> Optional[Float64]:

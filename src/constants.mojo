@@ -13,13 +13,19 @@ comptime SQLITE_LOCKED: c_int = 6
 comptime SQLITE_NOMEM: c_int = 7
 comptime SQLITE_READONLY: c_int = 8
 comptime SQLITE_INTERRUPT: c_int = 9
+comptime SQLITE_IOERR: c_int = 10
 comptime SQLITE_CORRUPT: c_int = 11
 comptime SQLITE_FULL: c_int = 13
 comptime SQLITE_CANTOPEN: c_int = 14
+comptime SQLITE_SCHEMA: c_int = 17
 comptime SQLITE_TOOBIG: c_int = 18
 comptime SQLITE_CONSTRAINT: c_int = 19
 comptime SQLITE_MISMATCH: c_int = 20
 comptime SQLITE_MISUSE: c_int = 21
+comptime SQLITE_AUTH: c_int = 23
+comptime SQLITE_FORMAT: c_int = 24
+comptime SQLITE_RANGE: c_int = 25
+comptime SQLITE_NOTADB: c_int = 26
 comptime SQLITE_ROW: c_int = 100
 comptime SQLITE_DONE: c_int = 101
 
@@ -78,7 +84,7 @@ struct Null(Equatable, TrivialRegisterPassable, Writable):
         w.write("NULL")
 
 
-__enum ColumnType(Equatable, ImplicitlyCopyable, Writable):
+enum ColumnType(Equatable, ImplicitlyCopyable, Writable):
     """Fundamental SQLite column storage class."""
 
     case integer
@@ -116,7 +122,7 @@ __enum ColumnType(Equatable, ImplicitlyCopyable, Writable):
                 w.write("NULL")
 
 
-__enum JournalMode(Equatable, ImplicitlyCopyable, Writable):
+enum JournalMode(Equatable, ImplicitlyCopyable, Writable):
     """SQLite `PRAGMA journal_mode` setting."""
 
     case delete
@@ -157,7 +163,7 @@ __enum JournalMode(Equatable, ImplicitlyCopyable, Writable):
                 w.write("OFF")
 
 
-__enum Synchronous(Equatable, ImplicitlyCopyable, Writable):
+enum Synchronous(Equatable, ImplicitlyCopyable, Writable):
     """SQLite `PRAGMA synchronous` setting."""
 
     case off
@@ -188,7 +194,7 @@ __enum Synchronous(Equatable, ImplicitlyCopyable, Writable):
                 w.write("EXTRA")
 
 
-__enum TransactionMode(Equatable, ImplicitlyCopyable, Writable):
+enum TransactionMode(Equatable, ImplicitlyCopyable, Writable):
     """SQLite transaction locking mode."""
 
     case deferred
@@ -223,7 +229,7 @@ __enum TransactionMode(Equatable, ImplicitlyCopyable, Writable):
                 w.write("EXCLUSIVE")
 
 
-__enum ThreadMode(Equatable, ImplicitlyCopyable, Writable):
+enum ThreadMode(Equatable, ImplicitlyCopyable, Writable):
     """SQLite connection threading/mutex open flag."""
 
     case default
@@ -240,7 +246,7 @@ __enum ThreadMode(Equatable, ImplicitlyCopyable, Writable):
                 w.write("FULLMUTEX")
 
 
-__enum CheckpointMode(Equatable, ImplicitlyCopyable, Writable):
+enum CheckpointMode(Equatable, ImplicitlyCopyable, Writable):
     """SQLite WAL checkpoint mode for `Database.wal_checkpoint()`."""
 
     case passive

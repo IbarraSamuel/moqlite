@@ -1,5 +1,6 @@
 """Structured `SqliteError` type capturing primary and extended SQLite result codes."""
 
+from std.collections import ImmSpan
 from std.ffi import c_int
 
 from .constants import (
@@ -9,15 +10,19 @@ from .constants import (
     SQLITE_CONSTRAINT_NOTNULL,
     SQLITE_CONSTRAINT_PRIMARYKEY,
     SQLITE_CONSTRAINT_UNIQUE,
+    SQLITE_CORRUPT,
     SQLITE_ERROR,
+    SQLITE_INTERRUPT,
     SQLITE_LOCKED,
+    SQLITE_MISMATCH,
     SQLITE_MISUSE,
     SQLITE_OK,
+    SQLITE_RANGE,
     SQLITE_READONLY,
 )
 
 
-struct SqliteError(Equatable, ImplicitlyCopyable, Writable):
+struct SqliteError(Copyable, Equatable, Movable, Writable):
     """Structured error raised by `moqlite` operations.
 
     Captures SQLite's primary result code (`code`), extended result code
@@ -54,8 +59,8 @@ struct SqliteError(Equatable, ImplicitlyCopyable, Writable):
     ) -> SqliteError:
         """Create a library-level `SqliteError` (e.g., decode or lookup error).
         """
-        var c = Int32(code)
-        return SqliteError(c, c, operation, message^)
+        var primary = Int32(code & c_int(0xFF))
+        return SqliteError(primary, Int32(code), operation, message^)
 
     @staticmethod
     def from_raw(
@@ -111,7 +116,43 @@ struct SqliteError(Equatable, ImplicitlyCopyable, Writable):
         """Return `True` for `SQLITE_MISUSE` errors."""
         return self.code == Int32(SQLITE_MISUSE)
 
+    @inline(.always)
+    def is_interrupt(self) -> Bool:
+        """Return `True` for `SQLITE_INTERRUPT` errors."""
+        return self.code == Int32(SQLITE_INTERRUPT)
+
+    @inline(.always)
+    def is_corrupt(self) -> Bool:
+        """Return `True` for `SQLITE_CORRUPT` errors."""
+        return self.code == Int32(SQLITE_CORRUPT)
+
+    @inline(.always)
+    def is_mismatch(self) -> Bool:
+        """Return `True` for `SQLITE_MISMATCH` errors."""
+        return self.code == Int32(SQLITE_MISMATCH)
+
+    @inline(.always)
+    def is_range(self) -> Bool:
+        """Return `True` for `SQLITE_RANGE` errors."""
+        return self.code == Int32(SQLITE_RANGE)
+
     def write_to(self, mut writer: Some[Writer]):
         writer.write(
             t"moqlite[{self.operation}] ({self.extended_code}): {self.message}"
         )
+
+
+@inline(.always)
+def _reject_interior_nul(
+    bytes: ImmSpan[Byte, _],
+    operation: StaticString,
+    label: StaticString,
+) raises SqliteError:
+    """Raise `SQLITE_MISUSE` if `bytes` contains any embedded NUL byte."""
+    for b in bytes:
+        if b == Byte(0):
+            raise SqliteError.library(
+                operation,
+                String(t"{label} must not contain NUL bytes."),
+                code=SQLITE_MISUSE,
+            )

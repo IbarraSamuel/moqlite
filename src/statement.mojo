@@ -1,9 +1,14 @@
 """RAII `Statement` wrapper with cached C-ABI calls, variadic binding, and row/struct iterators."""
 
-from std.builtin.enum_like import EnumLike
-from std.builtin.rebind import downcast
-from std.builtin.tuple import __TupleLike
-from std.builtin.variadics import TypeList
+from ._compat import (
+    EnumLike,
+    TypeList,
+    __TupleLike,
+    downcast,
+    is_stdlib_optional,
+    is_stdlib_string_literal,
+    optional_payload_ref,
+)
 from std.collections import Array, ImmSpan, List, Span
 from std.ffi import CStringSpan, c_int
 from std.memory import ImmPointer, MutPointer, Pointer, unsafe_memcpy
@@ -13,16 +18,19 @@ from .constants import (
     ColumnType,
     Null,
     SQLITE_DONE,
+    SQLITE_MISMATCH,
     SQLITE_OK,
+    SQLITE_RANGE,
     SQLITE_ROW,
     SQLITE_STATIC,
     SQLITE_TOOBIG,
     SQLITE_TRANSIENT,
 )
-from .error import SqliteError
+from .error import SqliteError, _reject_interior_nul
 from .ffi import _SqliteApi, _db_error
 from .row import (
     Row,
+    _clamp_col_index,
     _col_blob_bytes,
     _col_bytes,
     _col_is_null,
@@ -38,9 +46,32 @@ from .row import (
 from .value import SqlValue, ToSql
 
 
+def _is_stdlib_span[T: AnyType]() -> Bool:
+    return reflect[T].name().startswith("std.collections.span.Span[")
+
+
+def _is_byte_span[T: AnyType]() -> Bool:
+    comptime if _is_stdlib_span[T]():
+        comptime if conforms_to(T, Iterable):
+            comptime IterT = downcast[T, Iterable].IteratorType[ImmAnyOrigin]
+            comptime if conforms_to(IterT, Iterator):
+                return downcast[IterT, Iterator].Element == Byte
+    return False
+
+
+@inline(.always)
+def _checked_bind_index(index: Int) raises SqliteError -> c_int:
+    if index < 1 or index > Int(Int32.max):
+        raise SqliteError.library(
+            "bind",
+            String(t"Bind parameter index {index} out of 32-bit range."),
+            code=SQLITE_RANGE,
+        )
+    return c_int(index)
+
+
 struct _ZeroCopyStringGrabber(Writer):
-    """Extracts a byte span from `StringSpan`/`StringLiteral` without heap allocation.
-    """
+    """Extracts a byte span from `StringLiteral` without heap allocation."""
 
     var bytes: ImmSpan[Byte, ImmUntrackedOrigin]
 
@@ -208,6 +239,11 @@ struct Statement[origin: ImmOrigin](Movable):
             raise self._error(rc, "reset")
 
     @inline(.always)
+    def _reset_quiet(mut self):
+        self._last_iter_error = None
+        _ = self._api[].reset(self._stmt)
+
+    @inline(.always)
     def clear_bindings(mut self) raises SqliteError:
         """Reset all bound parameters to SQL `NULL`."""
         var rc = self._api[].clear_bindings(self._stmt)
@@ -246,10 +282,26 @@ struct Statement[origin: ImmOrigin](Movable):
             return s^
         return None
 
+    def sql(self) -> String:
+        """Return the original UTF-8 SQL text used to prepare this statement."""
+        if case .some(ptr) = self._api[].sql(self._stmt):
+            # SAFETY: `sqlite3_sql` returns a statement-owned NUL-terminated
+            # UTF-8 string valid until finalization. MUST NOT be passed to
+            # `sqlite3_free`.
+            return String(
+                StringSpan[ImmUntrackedOrigin](
+                    unsafe_from_utf8=CStringSpan[ImmUntrackedOrigin](
+                        unsafe_from_ptr=ptr
+                    )
+                )
+            )
+        return String("")
+
     def parameter_index(self, name: StringSpan) raises SqliteError -> Int:
         """Look up 1-based parameter index for a named placeholder (e.g. `:id`, `@name`, `$x`).
         """
         var bytes = name.as_bytes()
+        _reject_interior_nul(bytes, "parameter_index", "Parameter name")
         var n = len(bytes)
         var idx: Int
         if n < 128:
@@ -270,6 +322,7 @@ struct Statement[origin: ImmOrigin](Movable):
                     self._stmt, name_c.as_c_string_span().ptr()
                 )
             )
+            _ = name_c^
         if idx == 0:
             raise SqliteError.library(
                 "parameter_index",
@@ -282,7 +335,8 @@ struct Statement[origin: ImmOrigin](Movable):
     @inline(.always)
     def bind_int64(mut self, index: Int, value: Int64) raises SqliteError:
         """Bind a 64-bit integer to 1-based parameter `index`."""
-        var rc = self._api[].bind_int64(self._stmt, c_int(index), value)
+        var c_idx = _checked_bind_index(index)
+        var rc = self._api[].bind_int64(self._stmt, c_idx, value)
         if rc != SQLITE_OK:
             raise self._error(rc, "bind_int64")
 
@@ -293,7 +347,8 @@ struct Statement[origin: ImmOrigin](Movable):
     @inline(.always)
     def bind_float64(mut self, index: Int, value: Float64) raises SqliteError:
         """Bind an IEEE-754 `Float64` to 1-based parameter `index`."""
-        var rc = self._api[].bind_double(self._stmt, c_int(index), value)
+        var c_idx = _checked_bind_index(index)
+        var rc = self._api[].bind_double(self._stmt, c_idx, value)
         if rc != SQLITE_OK:
             raise self._error(rc, "bind_double")
 
@@ -303,7 +358,8 @@ struct Statement[origin: ImmOrigin](Movable):
 
     @inline(.always)
     def bind_null(mut self, index: Int) raises SqliteError:
-        var rc = self._api[].bind_null(self._stmt, c_int(index))
+        var c_idx = _checked_bind_index(index)
+        var rc = self._api[].bind_null(self._stmt, c_idx)
         if rc != SQLITE_OK:
             raise self._error(rc, "bind_null")
 
@@ -322,13 +378,14 @@ struct Statement[origin: ImmOrigin](Movable):
     ) raises SqliteError:
         """Bind UTF-8 bytes directly (`SQLITE_TRANSIENT` — SQLite copies safely).
         """
+        var c_idx = _checked_bind_index(index)
         var n = len(bytes)
         if n == 0:
             var empty: StaticString = ""
             # SAFETY: Passing length 0 with a valid static empty string pointer.
             var rc = self._api[].bind_text(
                 self._stmt,
-                c_int(index),
+                c_idx,
                 empty.unsafe_ptr(),
                 c_int(0),
                 SQLITE_STATIC,
@@ -346,7 +403,7 @@ struct Statement[origin: ImmOrigin](Movable):
         # instructs SQLite to make its own copy before returning.
         var rc = self._api[].bind_text(
             self._stmt,
-            c_int(index),
+            c_idx,
             bytes.unsafe_ptr(),
             c_int(n),
             SQLITE_TRANSIENT,
@@ -370,6 +427,7 @@ struct Statement[origin: ImmOrigin](Movable):
             Caller must keep the backing storage of `value` alive until after
             `step()`/`run()` completes (beware Mojo ASAP destruction).
         """
+        var c_idx = _checked_bind_index(index)
         var bytes = value.as_bytes()
         var n = len(bytes)
         if n == 0:
@@ -377,7 +435,7 @@ struct Statement[origin: ImmOrigin](Movable):
             # SAFETY: Passing length 0 with a valid static empty string pointer.
             var rc = self._api[].bind_text(
                 self._stmt,
-                c_int(index),
+                c_idx,
                 empty.unsafe_ptr(),
                 c_int(0),
                 SQLITE_STATIC,
@@ -394,7 +452,7 @@ struct Statement[origin: ImmOrigin](Movable):
         # SAFETY: Caller guarantees `value`'s storage outlives `step()`/`run()`.
         var rc = self._api[].bind_text(
             self._stmt,
-            c_int(index),
+            c_idx,
             bytes.unsafe_ptr(),
             c_int(n),
             SQLITE_STATIC,
@@ -416,13 +474,14 @@ struct Statement[origin: ImmOrigin](Movable):
         mut self, index: Int, bytes: ImmSpan[Byte, _]
     ) raises SqliteError:
         """Bind a raw binary BLOB (`SQLITE_TRANSIENT`)."""
+        var c_idx = _checked_bind_index(index)
         var n = len(bytes)
         if n == 0:
             var empty: StaticString = ""
             # SAFETY: Passing length 0 with a valid static pointer.
             var rc = self._api[].bind_blob(
                 self._stmt,
-                c_int(index),
+                c_idx,
                 empty.unsafe_ptr(),
                 c_int(0),
                 SQLITE_STATIC,
@@ -440,7 +499,7 @@ struct Statement[origin: ImmOrigin](Movable):
         # instructs SQLite to make its own copy before returning.
         var rc = self._api[].bind_blob(
             self._stmt,
-            c_int(index),
+            c_idx,
             bytes.unsafe_ptr(),
             c_int(n),
             SQLITE_TRANSIENT,
@@ -458,13 +517,14 @@ struct Statement[origin: ImmOrigin](Movable):
             Caller must keep the backing storage of `bytes` alive until after
             `step()`/`run()` completes (beware Mojo ASAP destruction).
         """
+        var c_idx = _checked_bind_index(index)
         var n = len(bytes)
         if n == 0:
             var empty: StaticString = ""
             # SAFETY: Passing length 0 with a valid static pointer.
             var rc = self._api[].bind_blob(
                 self._stmt,
-                c_int(index),
+                c_idx,
                 empty.unsafe_ptr(),
                 c_int(0),
                 SQLITE_STATIC,
@@ -481,7 +541,7 @@ struct Statement[origin: ImmOrigin](Movable):
         # SAFETY: Caller guarantees `bytes`'s storage outlives `step()`/`run()`.
         var rc = self._api[].bind_blob(
             self._stmt,
-            c_int(index),
+            c_idx,
             bytes.unsafe_ptr(),
             c_int(n),
             SQLITE_STATIC,
@@ -496,7 +556,6 @@ struct Statement[origin: ImmOrigin](Movable):
         """Bind any supported Mojo value to 1-based parameter `index` at compile time (zero boxing).
         """
         comptime r = reflect[T]
-        comptime bname = r.base_name()
 
         comptime match T:
             case == Int64:
@@ -510,9 +569,29 @@ struct Statement[origin: ImmOrigin](Movable):
             case == Int8:
                 self.bind_int64(index, Int64(rebind[Int8](val)))
             case == UInt:
-                self.bind_int64(index, Int64(rebind[UInt](val)))
+                var u = UInt64(rebind[UInt](val))
+                if u > UInt64(Int64.max):
+                    raise SqliteError.library(
+                        "bind",
+                        String(
+                            t"Unsigned integer {u} exceeds SQLite signed"
+                            t" 64-bit INTEGER max ({Int64.max})."
+                        ),
+                        code=SQLITE_MISMATCH,
+                    )
+                self.bind_int64(index, Int64(u))
             case == UInt64:
-                self.bind_int64(index, Int64(rebind[UInt64](val)))
+                var u = rebind[UInt64](val)
+                if u > UInt64(Int64.max):
+                    raise SqliteError.library(
+                        "bind",
+                        String(
+                            t"Unsigned integer {u} exceeds SQLite signed"
+                            t" 64-bit INTEGER max ({Int64.max})."
+                        ),
+                        code=SQLITE_MISMATCH,
+                    )
+                self.bind_int64(index, Int64(u))
             case == UInt32:
                 self.bind_int64(index, Int64(rebind[UInt32](val)))
             case == UInt16:
@@ -527,11 +606,31 @@ struct Statement[origin: ImmOrigin](Movable):
                 self.bind_float64(index, Float64(rebind[Float32](val)))
             case == String:
                 self.bind_text(index, rebind[String](val).as_bytes())
-            case == StaticString:
-                # SAFETY: `StaticString` points to immortal static storage.
-                self.unsafe_bind_text_static(index, rebind[StaticString](val))
+            case == StringSpan[ImmAnyOrigin]:
+                # SAFETY: `T` is verified to be stdlib `StringSpan[...]`
+                # (including `StaticString`); `rebind` erases only the
+                # compile-time origin parameter and `bind_text` copies the
+                # bytes synchronously via `SQLITE_TRANSIENT` before returning.
+                # `case == StaticString:` is intentionally avoided because Mojo
+                # 1.3.0 erases origins in type equality, which would route
+                # non-static `StringSpan` values into `SQLITE_STATIC` (UAF).
+                self.bind_text(
+                    index, rebind[StringSpan[ImmAnyOrigin]](val).as_bytes()
+                )
             case == List[Byte]:
                 self.bind_blob(index, Span(rebind[List[Byte]](val)))
+            case == Span[Byte, MutAnyOrigin]:
+                # SAFETY: `T` is verified to be stdlib `Span[Byte, ...]`
+                # (generic address space); `rebind` erases only the
+                # compile-time origin parameter and `bind_blob` copies the
+                # bytes synchronously via `SQLITE_TRANSIENT` before returning.
+                self.bind_blob(index, rebind[Span[Byte, MutAnyOrigin]](val))
+            case == ImmSpan[Byte, ImmAnyOrigin]:
+                # SAFETY: `T` is verified to be stdlib `ImmSpan[Byte, ...]`
+                # (generic address space); `rebind` erases only the
+                # compile-time origin parameter and `bind_blob` copies the
+                # bytes synchronously via `SQLITE_TRANSIENT` before returning.
+                self.bind_blob(index, rebind[ImmSpan[Byte, ImmAnyOrigin]](val))
             case == Null | == NoneType:
                 self.bind_null(index)
             case == SqlValue:
@@ -548,43 +647,34 @@ struct Statement[origin: ImmOrigin](Movable):
                     case .blob(ref b):
                         self.bind_blob(index, Span(b))
             case _:
-                comptime if bname == "StringLiteral":
+                comptime if is_stdlib_string_literal[T]():
                     comptime assert conforms_to(T, Writable)
                     var grab = _ZeroCopyStringGrabber()
                     rebind[downcast[T, Writable]](val).write_to(grab)
-                    # SAFETY: `StringLiteral` points to immortal static UTF-8 storage.
+                    # SAFETY: `T` is verified to be stdlib `StringLiteral`,
+                    # which points to immortal static UTF-8 storage.
                     self.unsafe_bind_text_static(
                         index, StringSpan(unsafe_from_utf8=grab.bytes)
                     )
-                elif bname == "StringSpan":
-                    comptime assert conforms_to(T, Writable)
-                    var grab = _ZeroCopyStringGrabber()
-                    rebind[downcast[T, Writable]](val).write_to(grab)
-                    self.bind_text(index, grab.bytes)
-                elif bname == "Span":
-                    comptime assert r.field_count() > 0
-                    comptime FieldT0 = r.field_types()[0]
-                    comptime assert (
-                        "SIMD[DType.uint8, 1]" in reflect[FieldT0].name()
-                    ), (
+                elif _is_stdlib_span[T]():
+                    comptime assert _is_byte_span[T](), (
                         t"moqlite: only Span[Byte] is supported for BLOB"
                         t" binding, got '{r.name()}'"
                     )
-                    # SAFETY: `T` is verified above to be `Span[Byte, ...]`,
-                    # which has identical layout to `ImmSpan[Byte, ImmUntrackedOrigin]`,
-                    # and `bind_blob` copies the bytes before returning.
-                    var sp = Pointer(to=val).unsafe_bitcast[
-                        ImmSpan[Byte, ImmUntrackedOrigin]
-                    ]()[]
-                    self.bind_blob(index, sp)
-                elif bname == "Optional":
+                    comptime assert False, (
+                        t"moqlite: only generic-address-space Span[Byte] is"
+                        t" supported for BLOB binding, got '{r.name()}'"
+                    )
+                elif is_stdlib_optional[T]():
                     comptime assert conforms_to(T, Boolable & EnumLike)
                     ref opt = rebind[downcast[T, Boolable & EnumLike]](val)
                     if not Bool(opt):
                         self.bind_null(index)
                     else:
-                        # SAFETY: `Bool(opt)` is `True`, so discriminant 1 (`some`) is active.
-                        ref pt = opt._unsafe_get_enum_payload[1]()
+                        # SAFETY: `T` is verified to be stdlib `Optional[...]`
+                        # and `Bool(opt)` is `True`, so discriminant 1 (`some`)
+                        # is active.
+                        ref pt = optional_payload_ref(opt)
                         comptime assert conforms_to(type_of(pt), __TupleLike)
                         self.bind(index, pt[0])
                 elif conforms_to(T, ToSql):
@@ -605,12 +695,18 @@ struct Statement[origin: ImmOrigin](Movable):
     @inline(.always)
     def _lookup_prefixed_param(
         self, prefix: StaticString, name: StringSpan
-    ) -> Int:
+    ) raises SqliteError -> Int:
+        var prefix_bytes = prefix.as_bytes()
         var bytes = name.as_bytes()
+        _reject_interior_nul(
+            prefix_bytes, "parameter_index", "Parameter prefix"
+        )
+        _reject_interior_nul(bytes, "parameter_index", "Parameter name")
+        var pn = len(prefix_bytes)
         var n = len(bytes)
-        if n + 1 < 128:
+        if pn == 1 and n + 1 < 128:
             var buf = Array[Byte, 128](uninitialized=True)
-            buf[0] = prefix.as_bytes()[0]
+            buf[0] = prefix_bytes[0]
             # SAFETY: `n + 1 < 128`, so `buf[1..n+1)` fits and `buf[n+1]` is NUL-terminated.
             if n > 0:
                 unsafe_memcpy(
@@ -622,14 +718,16 @@ struct Statement[origin: ImmOrigin](Movable):
             return Int(
                 self._api[].bind_parameter_index(self._stmt, buf.unsafe_ptr())
             )
-        var s = String(capacity_bytes=n + 2)
+        var s = String(capacity_bytes=pn + n + 1)
         s += prefix
         s += name
-        return Int(
+        var idx = Int(
             self._api[].bind_parameter_index(
                 self._stmt, s.as_c_string_span().ptr()
             )
         )
+        _ = s^
+        return idx
 
     def _resolve_struct_param_map[
         T: AnyType
@@ -806,14 +904,14 @@ struct Statement[origin: ImmOrigin](Movable):
     ) -> Optional[SqliteError] __accesses(none Self.origin):
         """Return the `SqliteError` captured by the most recent `rows()` iteration, if any.
         """
-        return self._last_iter_error
+        return self._last_iter_error.copy()
 
     @inline(.always)
     def check_error(self) raises SqliteError __accesses(none Self.origin):
         """Raise any `SqliteError` captured during the most recent `rows()` iteration.
         """
-        if case .some(err) = self._last_iter_error:
-            raise err
+        if case .some(ref err) = self._last_iter_error:
+            raise err.copy()
 
     @inline(.always)
     def column_count(self) -> Int:
@@ -822,7 +920,9 @@ struct Statement[origin: ImmOrigin](Movable):
     @inline(.always)
     def column_name(self, col: Int) -> StringSpan[origin_of(self)]:
         """Borrow the SQL name of result column `col` zero-copy."""
-        if case .some(p) = self._api[].column_name(self._stmt, c_int(col)):
+        if case .some(p) = self._api[].column_name(
+            self._stmt, _clamp_col_index(col)
+        ):
             # SAFETY: `sqlite3_column_name` returns a NUL-terminated UTF-8
             # string valid until the statement is finalized.
             return StringSpan[origin_of(self)](
@@ -843,7 +943,7 @@ struct Statement[origin: ImmOrigin](Movable):
     @inline(.always)
     def column_type(self, col: Int) -> ColumnType:
         return ColumnType.from_raw(
-            self._api[].column_type(self._stmt, c_int(col))
+            self._api[].column_type(self._stmt, _clamp_col_index(col))
         )
 
     @inline(.always)
@@ -852,7 +952,7 @@ struct Statement[origin: ImmOrigin](Movable):
 
     @inline(.always)
     def column_int64(self, col: Int) -> Int64:
-        return self._api[].column_int64(self._stmt, c_int(col))
+        return self._api[].column_int64(self._stmt, _clamp_col_index(col))
 
     @inline(.always)
     def column_int(self, col: Int) -> Int:
@@ -866,11 +966,23 @@ struct Statement[origin: ImmOrigin](Movable):
 
     @inline(.always)
     def column_float64(self, col: Int) -> Float64:
-        return self._api[].column_double(self._stmt, c_int(col))
+        return self._api[].column_double(self._stmt, _clamp_col_index(col))
+
+    @inline(.always)
+    def column_optional_float64(self, col: Int) -> Optional[Float64]:
+        if self.column_is_null(col):
+            return None
+        return self.column_float64(col)
 
     @inline(.always)
     def column_bool(self, col: Int) -> Bool:
         return self.column_int64(col) != 0
+
+    @inline(.always)
+    def column_optional_bool(self, col: Int) -> Optional[Bool]:
+        if self.column_is_null(col):
+            return None
+        return self.column_bool(col)
 
     @inline(.always)
     def column_bytes(self, col: Int) -> ImmSpan[Byte, origin_of(self)]:
@@ -909,6 +1021,11 @@ struct Statement[origin: ImmOrigin](Movable):
     def column_blob(self, col: Int) -> List[Byte]:
         return _copy_blob(self.column_blob_bytes(col))
 
+    def column_optional_blob(self, col: Int) -> Optional[List[Byte]]:
+        if self.column_is_null(col):
+            return None
+        return self.column_blob(col)
+
     @inline(.always)
     def column_value(self, col: Int) -> SqlValue:
         """Decode column `col` dynamically into a `SqlValue`."""
@@ -921,39 +1038,45 @@ struct Statement[origin: ImmOrigin](Movable):
     ](mut self) raises SqliteError -> List[T]:
         """Collect all rows into `List[T]` using zero-overhead positional decoding (scalar, `Tuple`, or struct).
         """
-        var out = List[T]()
-        while self.step():
-            comptime if _is_sql_scalar[T]:
-                out.append(_decode_column[T](self._api[], self._stmt, 0))
-            elif conforms_to(T, __TupleLike):
-                out.append(_decode_tuple[T](self._api[], self._stmt))
-            else:
-                out.append(
-                    _decode_struct_positional[T](self._api[], self._stmt)
-                )
-        return out^
+        try:
+            var out = List[T]()
+            while self.step():
+                comptime if _is_sql_scalar[T]:
+                    out.append(_decode_column[T](self._api[], self._stmt, 0))
+                elif conforms_to(T, __TupleLike):
+                    out.append(_decode_tuple[T](self._api[], self._stmt))
+                else:
+                    out.append(
+                        _decode_struct_positional[T](self._api[], self._stmt)
+                    )
+            return out^
+        finally:
+            self._reset_quiet()
 
     def query_all_by_name[
         T: Movable & Deinitable
     ](mut self) raises SqliteError -> List[T]:
         """Collect all rows into `List[T]`, resolving column names ONCE per statement.
         """
-        var out = List[T]()
-        if not self.step():
-            return out^
-        var col_map = _resolve_struct_column_map[T](self._api[], self._stmt)
-        out.append(_decode_struct_mapped[T](self._api[], self._stmt, col_map))
-        while self.step():
+        try:
+            var out = List[T]()
+            if not self.step():
+                return out^
+            var col_map = _resolve_struct_column_map[T](self._api[], self._stmt)
             out.append(
                 _decode_struct_mapped[T](self._api[], self._stmt, col_map)
             )
-        return out^
+            while self.step():
+                out.append(
+                    _decode_struct_mapped[T](self._api[], self._stmt, col_map)
+                )
+            return out^
+        finally:
+            self._reset_quiet()
 
-    def query_opt[
+    def _query_opt_no_reset[
         T: Movable & Deinitable
     ](mut self) raises SqliteError -> Optional[T]:
-        """Fetch the first row decoded as `T` (scalar, `Tuple`, or struct), or `None` if no rows.
-        """
         if not self.step():
             return None
         comptime if _is_sql_scalar[T]:
@@ -963,44 +1086,69 @@ struct Statement[origin: ImmOrigin](Movable):
         else:
             return _decode_struct_positional[T](self._api[], self._stmt)
 
-    def query_opt_by_name[
+    def _query_opt_by_name_no_reset[
         T: Movable & Deinitable
     ](mut self) raises SqliteError -> Optional[T]:
-        """Fetch the first row decoded by SQL column name as `T`, or `None` if no rows.
-        """
         if not self.step():
             return None
         var col_map = _resolve_struct_column_map[T](self._api[], self._stmt)
         return _decode_struct_mapped[T](self._api[], self._stmt, col_map)
 
+    def query_opt[
+        T: Movable & Deinitable
+    ](mut self) raises SqliteError -> Optional[T]:
+        """Fetch the first row decoded as `T` (scalar, `Tuple`, or struct), or `None` if no rows.
+        """
+        try:
+            return self._query_opt_no_reset[T]()
+        finally:
+            self._reset_quiet()
+
+    def query_opt_by_name[
+        T: Movable & Deinitable
+    ](mut self) raises SqliteError -> Optional[T]:
+        """Fetch the first row decoded by SQL column name as `T`, or `None` if no rows.
+        """
+        try:
+            return self._query_opt_by_name_no_reset[T]()
+        finally:
+            self._reset_quiet()
+
     def query_one[T: Movable & Deinitable](mut self) raises SqliteError -> T:
         """Fetch exactly one row decoded as `T`, raising if 0 or >1 rows are returned.
         """
-        guard case .some(var val) = self.query_opt[T]() else:
-            raise SqliteError.library(
-                "query_one", String("Query returned no rows.")
-            )
-        if self.step():
-            raise SqliteError.library(
-                "query_one", String("Query returned more than one row.")
-            )
-        return val^
+        try:
+            guard case .some(var val) = self._query_opt_no_reset[T]() else:
+                raise SqliteError.library(
+                    "query_one", String("Query returned no rows.")
+                )
+            if self.step():
+                raise SqliteError.library(
+                    "query_one", String("Query returned more than one row.")
+                )
+            return val^
+        finally:
+            self._reset_quiet()
 
     def query_one_by_name[
         T: Movable & Deinitable
     ](mut self) raises SqliteError -> T:
         """Fetch exactly one row decoded by SQL column name as `T`, raising if 0 or >1 rows.
         """
-        guard case .some(var val) = self.query_opt_by_name[T]() else:
-            raise SqliteError.library(
-                "query_one_by_name", String("Query returned no rows.")
-            )
-        if self.step():
-            raise SqliteError.library(
-                "query_one_by_name",
-                String("Query returned more than one row."),
-            )
-        return val^
+        try:
+            var first = self._query_opt_by_name_no_reset[T]()
+            guard case .some(var val) = first^ else:
+                raise SqliteError.library(
+                    "query_one_by_name", String("Query returned no rows.")
+                )
+            if self.step():
+                raise SqliteError.library(
+                    "query_one_by_name",
+                    String("Query returned more than one row."),
+                )
+            return val^
+        finally:
+            self._reset_quiet()
 
     def query_scalar[T: Movable & Deinitable](mut self) raises SqliteError -> T:
         """Alias for `query_one[T]` for single-column scalar queries."""
