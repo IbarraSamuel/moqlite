@@ -51,7 +51,7 @@
 
 ## Requirements
 
-- **Mojo**: `1.3.0` (from `https://conda.modular.com/max/`)
+- **Mojo**: `1.3.0` (from `https://prefix.dev/max`)
 - **SQLite**: `libsqlite >= 3.40` (bundled automatically when using Pixi)
 - **Platforms**: `osx-arm64` (macOS Apple Silicon), `linux-64`, and `linux-aarch64`
 
@@ -65,7 +65,7 @@ Prebuilt `.mojoc` packages for `osx-arm64`, `linux-64`, and `linux-aarch64` are 
 
 ```toml
 [workspace]
-channels = ["https://conda.modular.com/max/", "https://prefix.dev/mojo-forge", "conda-forge"]
+channels = ["https://prefix.dev/max", "https://prefix.dev/mojo-forge", "https://prefix.dev/conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 
 [dependencies]
