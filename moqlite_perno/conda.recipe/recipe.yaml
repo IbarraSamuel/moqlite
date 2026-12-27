@@ -1,5 +1,5 @@
 context:
-  version: "1.3.0"
+  version: "1.3.1"
 
 package:
   name: moqlite-perno
@@ -52,6 +52,16 @@ about:
   license: MIT
   license_file: LICENSE
   summary: Optional async SQLite3 companion package for moqlite powered by Perno io_blocking and cooperative StopToken cancellation.
+  description: |
+    **moqlite-perno** is the optional async SQLite3 companion for `moqlite`, powered by the Perno async runtime. It lets high-concurrency Mojo web servers and services query SQLite safely without ever blocking a reactor thread—and supports clean cancellation when a client disconnects or a request times out.
+
+    ### Key Strengths
+    - **Never blocks the event loop:** Offloads SQLite calls through stack-allocated requests on Perno's `io_blocking` worker pool, working uniformly across live I/O, `perno-web`, and Perno's deterministic simulator (`SimProactor`).
+    - **Safe async connection & pool handles:** Exposes `Send & Sync` `AsyncDatabase` and `AsyncPool` handles backed by `ThreadMode.no_mutex` connections and pinned async synchronization primitives.
+    - **Memory-safe cooperative cancellation:** Connects Perno `StopToken`s directly to `sqlite3_interrupt` so long-running queries abort promptly without use-after-free hazards.
+    - **Off-thread closure transactions:** Runs `BEGIN`, your transaction closure, and `COMMIT`/`ROLLBACK` inside a single offloaded operation so transaction teardown never stalls a core shard.
+
+    Requires `moqlite`, `perno`, and `libsqlite`.
 
 extra:
   maintainers:

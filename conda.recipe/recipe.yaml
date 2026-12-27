@@ -1,5 +1,5 @@
 context:
-  version: "1.3.0"
+  version: "1.3.1"
 
 package:
   name: moqlite
@@ -45,6 +45,15 @@ about:
   license: MIT
   license_file: LICENSE
   summary: High-performance, zero-dlsym-overhead SQLite3 FFI wrapper with RAII transactions and compile-time reflection for Mojo.
+  description: |
+    **moqlite** is a high-performance, ergonomic SQLite3 library for Mojo that makes working with relational databases both remarkably fast and remarkably safe. It removes repetitive SQL boilerplate with compile-time struct mapping while guaranteeing clean resource teardown and reliable transactions.
+
+    ### Key Strengths
+    - **Zero per-call FFI lookup overhead:** Resolves all 46 `sqlite3_*` C-ABI symbols once into a process-cached function table—eliminating repeated `dlsym` overhead on every connection open.
+    - **Automatic RAII safety:** Databases, prepared statements, transactions, and nested savepoints clean up deterministically, automatically rolling back uncommitted work if an error is raised.
+    - **Zero-boilerplate compile-time reflection:** Bind parameters (`execute`, `execute_struct`, `execute_many_structs`) and decode rows directly into Mojo structs or tuples (`query_all[T]`, `query_all_by_name[T]`) with `@__annotation(sql_attr.*)` support and compile-time column checks.
+    - **Zero-copy reads & structured errors:** Stream rows with origin-tracked zero-copy column views, inspect extended SQLite error codes via `SqliteError`, and run WAL checkpoints or online backups.
+    - **Lean core, async ready:** Core `moqlite` has zero runtime dependencies beyond `libsqlite`; add `moqlite-perno` when you want non-blocking async SQLite inside Perno services.
 
 extra:
   maintainers:
