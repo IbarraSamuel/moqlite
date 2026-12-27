@@ -11,8 +11,7 @@
 - [Features](#features)
 - [Requirements](#requirements)
 - [Installation](#installation)
-  - [Pixi (`pixi-build` Git Dependency)](#pixi-pixi-build-git-dependency)
-  - [Conda (`prefix.dev/mojo-forge`)](#conda-prefixdevmojo-forge)
+  - [Pixi (`prefix.dev/mojo-forge`)](#pixi-prefixdevmojo-forge)
   - [Optional Async Companion (`moqlite-perno`)](#optional-async-companion-moqlite-perno)
   - [Local Path Dependency](#local-path-dependency)
   - [Build a `.mojoc` Package from Source](#build-a-mojoc-package-from-source)
@@ -52,7 +51,7 @@
 
 ## Requirements
 
-- **Mojo**: `1.3.0` (from `https://conda.modular.com/max/`)
+- **Mojo**: `1.3.0` (from `https://prefix.dev/max`)
 - **SQLite**: `libsqlite >= 3.40` (bundled automatically when using Pixi)
 - **Platforms**: `osx-arm64` (macOS Apple Silicon), `linux-64`, and `linux-aarch64`
 
@@ -60,27 +59,29 @@
 
 ## Installation
 
-### Pixi (`pixi-build` Git Dependency)
+### Pixi (`prefix.dev/mojo-forge`)
 
-`moqlite` is configured as a [`pixi-build-mojo`](https://pixi.sh) package. Add it directly from Git in your `pixi.toml`:
+Prebuilt `.mojoc` packages for `osx-arm64`, `linux-64`, and `linux-aarch64` are published on [`https://prefix.dev/mojo-forge`](https://prefix.dev/mojo-forge):
 
 ```toml
 [workspace]
-channels = ["https://conda.modular.com/max/", "conda-forge"]
+channels = ["https://prefix.dev/max", "https://prefix.dev/mojo-forge", "https://prefix.dev/conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
-preview = ["pixi-build"]
 
 [dependencies]
 mojo = "==1.3.0"
-libsqlite = ">=3.40"
-moqlite = { git = "https://github.com/IbarraSamuel/moqlite.git" }
+moqlite = ">=1.3.0,<1.4"
 ```
 
-Then install your environment:
+Then install your environment (`libsqlite >=3.40` resolves automatically):
 
 ```bash
 pixi install
 ```
+
+### Optional Async Companion (`moqlite-perno`)
+
+Core `moqlite` (`src/`) has zero dependency on `perno`. For async fiber offload (`Io.io_blocking`), WAL read/write pooling, and cooperative `StopToken` → `sqlite3_interrupt` cancellation, install the optional companion package `moqlite-perno` (also published on [`https://prefix.dev/mojo-forge`](https://prefix.dev/mojo-forge)) — see [`moqlite_perno/README.md`](moqlite_perno/README.md).
 
 ### Local Path Dependency
 
@@ -107,25 +108,6 @@ Then run your Mojo file against the compiled package:
 ```bash
 mojo run -I /path/to/moqlite/package your_app.mojo
 ```
-
-### Conda (`prefix.dev/mojo-forge`)
-
-Prebuilt `.mojoc` conda packages for `osx-arm64`, `linux-64`, and `linux-aarch64` are configured to publish to [`https://prefix.dev/mojo-forge`](https://prefix.dev/mojo-forge) on release tags:
-
-```toml
-[workspace]
-channels = ["https://conda.modular.com/max", "https://prefix.dev/mojo-forge", "conda-forge"]
-platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
-
-[dependencies]
-mojo-compiler = "==1.3.0"
-moqlite = "==1.3.0"
-libsqlite = ">=3.40"
-```
-
-### Optional Async Companion (`moqlite-perno`)
-
-Core `moqlite` (`src/`) has zero dependency on `perno`. For async fiber offload (`Io.io_blocking`), WAL read/write pooling, and cooperative `StopToken` → `sqlite3_interrupt` cancellation, see the optional companion package [`moqlite-perno`](moqlite_perno/README.md).
 
 ### `libsqlite3` Resolution
 

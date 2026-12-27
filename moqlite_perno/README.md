@@ -24,16 +24,19 @@ Core `moqlite` (`src/`) has zero dependency on `perno`.
 
 ## Installation (Pixi)
 
-The `path = ".."` / `path = "."` entries below apply when configuring inside `moqlite_perno/`; external consumers should adjust those paths (or point to the published packages).
+Prebuilt `.mojoc` packages for `moqlite-perno` (along with `moqlite` and `perno`) are published on [`https://prefix.dev/mojo-forge`](https://prefix.dev/mojo-forge) for `osx-arm64`, `linux-64`, and `linux-aarch64`:
 
 ```toml
+[workspace]
+channels = ["https://prefix.dev/max", "https://prefix.dev/mojo-forge", "https://prefix.dev/conda-forge"]
+platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
+
 [dependencies]
 mojo = "==1.3.0"
-moqlite = { path = ".." }
-moqlite-perno = { path = "." }
-perno = { git = "https://github.com/IbarraSamuel/perno", tag = "v1.3.2" }
-libsqlite = ">=3.40"
+moqlite-perno = ">=1.3.0,<1.4"
 ```
+
+`pixi install` resolves `moqlite`, `perno`, and `libsqlite >=3.40` automatically.
 
 ## Examples
 
