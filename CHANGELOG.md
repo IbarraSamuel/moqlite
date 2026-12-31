@@ -2,6 +2,13 @@
 
 All notable changes to `moqlite` (and the optional `moqlite-perno` companion package) are documented in this file.
 
+## [1.3.2] — 2026-12-31
+
+### Changed
+- **Package source layout (`src/` -> `src/moqlite/`)**: Moved all core `moqlite` source files (`__init__.mojo`, `_compat/`, `attr.mojo`, `constants.mojo`, `database.mojo`, `error.mojo`, `ffi.mojo`, `row.mojo`, `statement.mojo`, `value.mojo`) from `src/` into `src/moqlite/` and updated `pixi.toml`, `conda.recipe/recipe.yaml`, `test-compat-audit`, and docs accordingly.
+  - **Rationale**: Mojo currently has a compiler/package collision issue when two `.mojoc` packages are precompiled from the same source folder name (`src/`) and define `enum`/`union`/struct types with the same names (e.g., `Mode`, `Result`, `Kind`, `KindTag`, `CaseStyle`, `OneOf`). Giving `moqlite` a unique directory/module root (`src/moqlite/`) allows packages to be imported together safely.
+- **Version bump (`1.3.1` -> `1.3.2`)**: Bumped `moqlite` and companion `moqlite-perno` (`moqlite_perno/moqlite_perno/` unchanged) in lockstep across all manifests and `pixi-build` metadata checks.
+
 ## [1.3.0] — 2026-12-25
 
 Release tagging (`v1.3.0`) follows pull request merge. This release migrates `moqlite` from `0.1.0` (`pyproject.toml`, Mojo `1.3.0.dev2026120205`) to stable Mojo `1.3.0` (`pixi.toml`, `osx-arm64` / `linux-64` / `linux-aarch64`), hardens type decoding and resource lifecycles, introduces the optional `moqlite-perno` async companion package, and adds comprehensive verification, conda recipes, and CI/release workflows.

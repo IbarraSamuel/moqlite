@@ -1,6 +1,6 @@
 [workspace]
 name = "moqlite_perno"
-version = "1.3.1"
+version = "1.3.2"
 authors = ["Samuel Ibarra <ing.samuelibarra@gmail.com>"]
 channels = ["https://conda.modular.com/max/", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
@@ -8,7 +8,7 @@ preview = ["pixi-build"]
 
 [package]
 name = "moqlite-perno"
-version = "1.3.1"
+version = "1.3.2"
 description = "Optional async SQLite3 companion package for moqlite powered by Perno io_blocking and cooperative StopToken cancellation."
 license = "MIT"
 homepage = "https://github.com/IbarraSamuel/moqlite"

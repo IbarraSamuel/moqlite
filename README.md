@@ -81,7 +81,7 @@ pixi install
 
 ### Optional Async Companion (`moqlite-perno`)
 
-Core `moqlite` (`src/`) has zero dependency on `perno`. For async fiber offload (`Io.io_blocking`), WAL read/write pooling, and cooperative `StopToken` → `sqlite3_interrupt` cancellation, install the optional companion package `moqlite-perno` (also published on [`https://prefix.dev/mojo-forge`](https://prefix.dev/mojo-forge)) — see [`moqlite_perno/README.md`](moqlite_perno/README.md).
+Core `moqlite` (`src/moqlite/`) has zero dependency on `perno`. For async fiber offload (`Io.io_blocking`), WAL read/write pooling, and cooperative `StopToken` → `sqlite3_interrupt` cancellation, install the optional companion package `moqlite-perno` (also published on [`https://prefix.dev/mojo-forge`](https://prefix.dev/mojo-forge)) — see [`moqlite_perno/README.md`](moqlite_perno/README.md).
 
 ### Local Path Dependency
 
@@ -711,7 +711,7 @@ moqlite/
 │       ├── database.mojo
 │       ├── error.mojo
 │       └── pool.mojo
-├── src/
+├── src/moqlite/
 │   ├── __init__.mojo                        # Public package exports
 │   ├── _compat/
 │   │   └── __init__.mojo                    # Isolated private stdlib/compiler & atomic BSS slot helpers
