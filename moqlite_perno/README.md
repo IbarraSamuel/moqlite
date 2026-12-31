@@ -2,7 +2,7 @@
 
 Optional async SQLite3 companion package for [`moqlite`](../README.md), powered by [`perno`](https://github.com/IbarraSamuel/perno) (`v1.3.2`) `Io.io_blocking` offload and cooperative `StopToken` -> `sqlite3_interrupt` cancellation.
 
-Core `moqlite` (`src/`) has zero dependency on `perno`.
+Core `moqlite` (`src/moqlite/`) has zero dependency on `perno`.
 
 ## Key Design Invariants
 

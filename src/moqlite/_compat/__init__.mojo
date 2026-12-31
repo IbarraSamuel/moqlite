@@ -87,7 +87,7 @@ def is_stdlib_string_literal[T: AnyType]() -> Bool:
     """Return True if `T` is stdlib `StringLiteral[...]`.
 
     Lives in `_compat` because it references the `std.builtin.*` module path,
-    which `pixi run test-compat-audit` isolates to `src/_compat/`.
+    which `pixi run test-compat-audit` isolates to `src/moqlite/_compat/`.
     """
     return (
         reflect[T]
